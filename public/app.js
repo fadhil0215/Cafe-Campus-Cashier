@@ -170,9 +170,11 @@ class SoundAlarmEngine {
     this.compressor = null;
     this.interval = null;
     this.timeout = null;
+    this.persistentTimer = null;
     this.isPlaying = false;
     this.vibrateInterval = null;
     this.unlocked = false;
+    this.audioUnlockedOnce = false;
     this.audioBlocked = false;
     this.readyWavUri = null;
     this.adminWavUri = null;
@@ -254,39 +256,46 @@ class SoundAlarmEngine {
         source.start(0);
       }
 
-      // Unlock HTML5 Audio elements silently without audible sound
-      if (this.readyAudio) {
-        this.readyAudio.muted = true;
-        const p1 = this.readyAudio.play();
-        if (p1 && typeof p1.then === 'function') {
-          p1.then(() => {
+      // Unlock HTML5 Audio elements ONLY once while idle (never pause an actively ringing alarm)
+      if (!this.audioUnlockedOnce && !this.isPlaying) {
+        this.audioUnlockedOnce = true;
+        if (this.readyAudio) {
+          this.readyAudio.muted = true;
+          const p1 = this.readyAudio.play();
+          if (p1 && typeof p1.then === 'function') {
+            p1.then(() => {
+              if (!this.isPlaying) {
+                this.readyAudio.pause();
+                this.readyAudio.currentTime = 0;
+              }
+              this.readyAudio.muted = false;
+            }).catch(() => { this.readyAudio.muted = false; this.audioUnlockedOnce = false; });
+          } else {
             this.readyAudio.pause();
             this.readyAudio.currentTime = 0;
             this.readyAudio.muted = false;
-          }).catch(() => { this.readyAudio.muted = false; });
-        } else {
-          this.readyAudio.pause();
-          this.readyAudio.currentTime = 0;
-          this.readyAudio.muted = false;
+          }
         }
-      }
-      if (this.adminAudio) {
-        this.adminAudio.muted = true;
-        const p2 = this.adminAudio.play();
-        if (p2 && typeof p2.then === 'function') {
-          p2.then(() => {
+        if (this.adminAudio) {
+          this.adminAudio.muted = true;
+          const p2 = this.adminAudio.play();
+          if (p2 && typeof p2.then === 'function') {
+            p2.then(() => {
+              if (!this.isPlaying) {
+                this.adminAudio.pause();
+                this.adminAudio.currentTime = 0;
+              }
+              this.adminAudio.muted = false;
+            }).catch(() => { this.adminAudio.muted = false; this.audioUnlockedOnce = false; });
+          } else {
             this.adminAudio.pause();
             this.adminAudio.currentTime = 0;
             this.adminAudio.muted = false;
-          }).catch(() => { this.adminAudio.muted = false; });
-        } else {
-          this.adminAudio.pause();
-          this.adminAudio.currentTime = 0;
-          this.adminAudio.muted = false;
+          }
         }
       }
       this.unlocked = true;
-      this.audioBlocked = false;
+      if (!this.isPlaying) this.audioBlocked = false;
     } catch { }
   }
 
@@ -396,7 +405,8 @@ class SoundAlarmEngine {
         // Untuk kasir: setelah durasi awal, jeda 10 detik lalu ingatkan kembali
         if (this.interval) { clearInterval(this.interval); this.interval = null; }
         if (audioEl) { try { audioEl.pause(); } catch {} }
-        setTimeout(() => {
+        this.persistentTimer = setTimeout(() => {
+          this.persistentTimer = null;
           if (this.isPlaying) {
             this.startAlarm('admin', 15, true);
           }
@@ -429,6 +439,7 @@ class SoundAlarmEngine {
     }
     if (this.interval) { clearInterval(this.interval); this.interval = null; }
     if (this.timeout) { clearTimeout(this.timeout); this.timeout = null; }
+    if (this.persistentTimer) { clearTimeout(this.persistentTimer); this.persistentTimer = null; }
     if (this.vibrateInterval) { clearInterval(this.vibrateInterval); this.vibrateInterval = null; }
     try { if ('vibrate' in navigator) navigator.vibrate(0); } catch { }
     const b = document.getElementById('alarmBanner');
@@ -482,8 +493,9 @@ function showUrgentReadyOverlay(o) {
 
   // Autoplay bypass: jika suara sempat terblokir, sentuhan pertama pengguna di mana saja langsung membunyikan alarm
   overlay.addEventListener('touchstart', async () => {
+    const wasBlocked = alarm.audioBlocked;
     await alarm.unlock();
-    if (!alarm.isPlaying) alarm.startAlarm('ready', 35);
+    if (wasBlocked || !alarm.isPlaying) alarm.startAlarm('ready', 35);
   }, { passive: true, once: true });
 }
 
@@ -622,7 +634,17 @@ function modal(html, cls = '') {
   d.className = 'modal-backdrop';
   d.innerHTML = `<div class="modal-card ${cls}">${html}</div>`;
   document.body.append(d);
+  const origRemove = d.remove.bind(d);
+  let closed = false;
+  d.remove = () => {
+    if (!closed) {
+      closed = true;
+      if (typeof d._onClose === 'function') { try { d._onClose(); } catch {} }
+    }
+    origRemove();
+  };
   d.addEventListener('click', e => { if (e.target === d || e.target.closest('[data-modal-close]')) d.remove() });
+  disposeOnLeave(() => { if (d.isConnected) d.remove(); });
   return d;
 }
 
@@ -657,38 +679,55 @@ document.addEventListener('click', e => {
 });
 
 const cartKey = 'cc_demo_cart_v6';
+const memStudentPhotos = { studentPhoto: null, facePhoto: null };
 function getCart() {
   try {
     const raw = JSON.parse(localStorage.getItem(cartKey) || '{}');
+    const info = raw.studentInfo || { campus: '', studentId: '', studentName: '' };
+    if (!info.studentPhoto && memStudentPhotos.studentPhoto) info.studentPhoto = memStudentPhotos.studentPhoto;
+    if (!info.facePhoto && memStudentPhotos.facePhoto) info.facePhoto = memStudentPhotos.facePhoto;
     return {
       tableToken: raw.tableToken || null,
       tableName: raw.tableName || null,
       customerType: raw.customerType === 'STUDENT' ? 'STUDENT' : 'REGULAR',
-      studentInfo: raw.studentInfo || { campus: '', studentId: '', studentName: '' },
+      studentInfo: info,
       items: Array.isArray(raw.items) ? raw.items : []
     };
   } catch { return { tableToken: null, tableName: null, customerType: 'REGULAR', studentInfo: { campus: '', studentId: '', studentName: '' }, items: [] }; }
 }
 function setCart(c) {
+  if (c?.studentInfo) {
+    if (c.studentInfo.studentPhoto && c.studentInfo.studentPhoto.startsWith('data:image')) memStudentPhotos.studentPhoto = c.studentInfo.studentPhoto;
+    if (c.studentInfo.facePhoto && c.studentInfo.facePhoto.startsWith('data:image')) memStudentPhotos.facePhoto = c.studentInfo.facePhoto;
+  }
   try {
     localStorage.setItem(cartKey, JSON.stringify(c));
   } catch (e) {
-    console.warn('Quota exceeded in localStorage, saving stripped cart:', e);
+    console.warn('Quota exceeded in localStorage, keeping photos in memory:', e);
     try {
       const stripped = JSON.parse(JSON.stringify(c));
       if (stripped.studentInfo) {
-        if (stripped.studentInfo.studentPhoto && stripped.studentInfo.studentPhoto.length > 500) {
-          stripped.studentInfo.studentPhoto = stripped.studentInfo.studentPhoto.substring(0, 100) + '...[cached]';
-        }
-        if (stripped.studentInfo.facePhoto && stripped.studentInfo.facePhoto.length > 500) {
-          stripped.studentInfo.facePhoto = stripped.studentInfo.facePhoto.substring(0, 100) + '...[cached]';
-        }
+        if (stripped.studentInfo.studentPhoto && stripped.studentInfo.studentPhoto.length > 500) stripped.studentInfo.studentPhoto = null;
+        if (stripped.studentInfo.facePhoto && stripped.studentInfo.facePhoto.length > 500) stripped.studentInfo.facePhoto = null;
       }
       localStorage.setItem(cartKey, JSON.stringify(stripped));
-    } catch (err2) {}
+    } catch {}
   }
 }
-function clearCart() { const c = getCart(); localStorage.setItem(cartKey, JSON.stringify({ tableToken: c.tableToken, tableName: c.tableName, customerType: c.customerType, studentInfo: c.studentInfo, items: [] })); }
+function clearCart() {
+  memStudentPhotos.studentPhoto = null;
+  memStudentPhotos.facePhoto = null;
+  try {
+    const c = getCart();
+    localStorage.setItem(cartKey, JSON.stringify({
+      tableToken: c.tableToken,
+      tableName: c.tableName,
+      customerType: 'REGULAR',
+      studentInfo: { campus: '', studentId: '', studentName: '' },
+      items: []
+    }));
+  } catch {}
+}
 function isStudent(c) { return Boolean(c && c.customerType === 'STUDENT'); }
 function getProductEffectivePrice(p, isStudentMode = false) { if (isStudentMode && Number(p?.studentPrice) > 0) return Number(p.studentPrice); return Number(p?.price || 0); }
 function cartTotal(c) { return (c.items || []).reduce((s, i) => s + Number(i.price || 0) * Number(i.quantity || 0), 0) }
@@ -800,13 +839,13 @@ let cachedSettings = null;
 async function fetchCachedSettings() {
   if (cachedSettings) return cachedSettings;
   try { cachedSettings = await api('/public/settings'); } 
-  catch { cachedSettings = { cafeName: 'Cafe Campus', wifiSsid: 'CafeCampus_HighSpeed', wifiPass: 'kopikampus2026', operatingHours: 'Setiap Hari (08:00 - 23:00 WIB)', cafeAddress: 'Kawasan Kampus Terpadu, Jl. Mahasiswa No. 8', cafePhone: '+62 812-3456-7890' }; }
+  catch { cachedSettings = { cafeName: 'Cafe Campus', wifiSsid: 'CafeCampus_FreeWiFi', wifiPass: 'kopikampus2026', demoMode: false, operatingHours: 'Setiap Hari (08:00 - 23:00 WIB)', cafeAddress: 'Kawasan Kampus Terpadu, Jl. Mahasiswa No. 8', cafePhone: '+62 812-3456-7890' }; }
   return cachedSettings;
 }
 
 async function wifiModal() {
   const s = await fetchCachedSettings();
-  const ssid = s.wifiSsid || 'CafeCampus_HighSpeed'; const pass = s.wifiPass || 'kopikampus2026';
+  const ssid = s.wifiSsid || 'CafeCampus_FreeWiFi'; const pass = s.wifiPass || 'kopikampus2026';
   const d = modal(`<div class="dialog">
     <div class="dialog-icon" style="background:var(--orange-soft);color:var(--orange);">${icon('wifi', 26)}</div>
     <h3>Wi-Fi Cafe Campus ⚡</h3>
@@ -967,7 +1006,7 @@ function baristaAiModal() {
           const p = products.find(x => x.id === pId);
           if (!p || !p.isAvailable) return toast('Maaf, menu ini sudah habis.', true);
           addCartItem(p);
-          updateCartViews();
+          if (typeof window.__ccOnCartChange === 'function') window.__ccOnCartChange();
           btn.textContent = '✓ Masuk Keranjang';
           btn.style.background = '#2c8b5b';
           btn.disabled = true;
@@ -1079,8 +1118,8 @@ function paymentBadge(o) {
   return `<div class="payment-cell"><span class="payment-badge ${isQris ? 'qris' : 'cash'}">${method}</span><span class="pay-status-pill ${paid ? 'paid' : 'pending'}"><i class="pay-dot"></i>${paid ? 'Lunas' : 'Pending'}</span>${proofTag}</div>`;
 }
 
-function adminLinks() {
-  return [
+function adminLinks(user = null) {
+  const all = [
     ['dashboard', '/admin', 'dashboard', 'Dashboard'],
     ['kds', '/admin/kds', 'chef', 'Layar Dapur (KDS)'],
     ['orders', '/admin/orders', 'orders', 'Pesanan'],
@@ -1095,12 +1134,20 @@ function adminLinks() {
     ['audit', '/admin/audit', 'shield', 'Audit Log'],
     ['settings', '/admin/settings', 'settings', 'Pengaturan']
   ];
+  if (user?.role === 'KITCHEN') {
+    return all.filter(([k]) => ['kds', 'menu', 'inventory'].includes(k));
+  }
+  return all;
 }
 function adminShell(content, active = 'dashboard', user = { name: 'Admin Cafe Campus' }) {
-  const links = adminLinks();
+  const links = adminLinks(user);
   const userName = user?.name || 'Admin Cafe Campus';
   const userRole = user?.role === 'CASHIER' ? 'Kasir' : user?.role === 'KITCHEN' ? 'Staf Barista & Dapur' : 'Administrator';
-  return `<div class="admin-app"><aside class="admin-sidebar"><a class="admin-logo" data-nav href="/admin">${brandMark(38)}<b>Cafe Campus</b></a><nav>${links.map(([k, h, ic, l]) => `<a data-nav href="${h}" class="${active === k ? 'active' : ''}">${icon(ic, 20)}<span>${l}</span></a>`).join('')}</nav><div class="sidebar-bottom"><div class="admin-user"><div class="avatar">A</div><div><b>${esc(userName)}</b><small>${esc(userRole)}</small></div></div><button class="sidebar-logout" id="sideLogout">${icon('logout', 18)}<span>Keluar</span></button></div></aside><main class="admin-main">${content}</main><nav class="admin-bottom-nav">${[['dashboard', '/admin', 'dashboard', 'Beranda'], ['kds', '/admin/kds', 'chef', 'Dapur'], ['orders', '/admin/orders', 'orders', 'Pesanan'], ['shifts', '/admin/shifts', 'clock', 'Shift']].map(([k, h, ic, l]) => `<a data-nav href="${h}" class="${active === k ? 'active' : ''}">${icon(ic, 18)}<span>${l}</span></a>`).join('')}<button id="moreNav" class="${['menu', 'inventory', 'faculties', 'categories', 'tables', 'payments', 'reports', 'audit', 'settings'].includes(active) ? 'active' : ''}">${icon('more', 18)}<span>Lainnya</span></button></nav></div>`;
+  const isKitchen = user?.role === 'KITCHEN';
+  const bottomTabs = isKitchen
+    ? [['kds', '/admin/kds', 'chef', 'Dapur'], ['menu', '/admin/menu', 'menu', 'Menu'], ['inventory', '/admin/inventory', 'box', 'Stok']]
+    : [['dashboard', '/admin', 'dashboard', 'Beranda'], ['kds', '/admin/kds', 'chef', 'Dapur'], ['orders', '/admin/orders', 'orders', 'Pesanan'], ['shifts', '/admin/shifts', 'clock', 'Shift']];
+  return `<div class="admin-app"><aside class="admin-sidebar"><a class="admin-logo" data-nav href="${isKitchen ? '/admin/kds' : '/admin'}">${brandMark(38)}<b>Cafe Campus</b></a><nav>${links.map(([k, h, ic, l]) => `<a data-nav href="${h}" class="${active === k ? 'active' : ''}">${icon(ic, 20)}<span>${l}</span></a>`).join('')}</nav><div class="sidebar-bottom"><div class="admin-user"><div class="avatar">${esc((userName || 'A')[0].toUpperCase())}</div><div><b>${esc(userName)}</b><small>${esc(userRole)}</small></div></div><button class="sidebar-logout" id="sideLogout">${icon('logout', 18)}<span>Keluar</span></button></div></aside><main class="admin-main">${content}</main><nav class="admin-bottom-nav">${bottomTabs.map(([k, h, ic, l]) => `<a data-nav href="${h}" class="${active === k ? 'active' : ''}">${icon(ic, 18)}<span>${l}</span></a>`).join('')}${isKitchen ? '' : `<button id="moreNav" class="${['menu', 'inventory', 'faculties', 'categories', 'tables', 'payments', 'reports', 'audit', 'settings'].includes(active) ? 'active' : ''}">${icon('more', 18)}<span>Lainnya</span></button>`}</nav></div>`;
 }
 
 function bindAdminChrome(active) {
@@ -1149,13 +1196,17 @@ function bindAdminChrome(active) {
     };
   }
 
-  // Interaksi universal di dalam dashboard kasir otomatis meng-unlock audio
+  // Interaksi universal di dalam dashboard kasir otomatis meng-unlock audio (bersihkan saat pindah halaman)
   const onAdminInteract = async () => {
     await alarm.unlock();
     updateAudioPill();
   };
   window.addEventListener('click', onAdminInteract, { passive: true });
   window.addEventListener('keydown', onAdminInteract, { passive: true });
+  disposeOnLeave(() => {
+    window.removeEventListener('click', onAdminInteract);
+    window.removeEventListener('keydown', onAdminInteract);
+  });
 }
 
 function adminAudioSettingsModal() {
@@ -1230,34 +1281,35 @@ function createRealtimeSubscription({ channel, order, access, onEvent, onStatusC
     if (onStatusChange) onStatusChange(status);
   };
 
+  const poll = async () => {
+    if (isClosed) return;
+    try {
+      const token = getAdminToken();
+      let q = `/events/poll?channel=${encodeURIComponent(channel)}&since=${cursor}`;
+      if (order) q += `&order=${encodeURIComponent(order)}&access=${encodeURIComponent(access || '')}`;
+      if (token) q += `&token=${encodeURIComponent(token)}`;
+      const res = await api(q);
+      if (res && res.ok) {
+        if (isFirstPoll && cursor === 0) {
+          cursor = res.cursor || 0;
+          isFirstPoll = false;
+          return;
+        }
+        isFirstPoll = false;
+        if (res.cursor) cursor = Math.max(cursor, res.cursor);
+        if (Array.isArray(res.events)) {
+          for (const ev of res.events) {
+            onEvent({ event: ev.event, data: ev.data });
+          }
+        }
+      }
+    } catch (err) {}
+  };
+
   const startPolling = () => {
     if (isClosed || pollTimer) return;
     mode = 'POLLING';
     updateStatus('POLLING');
-    const poll = async () => {
-      if (isClosed) return;
-      try {
-        const token = getAdminToken();
-        let q = `/events/poll?channel=${encodeURIComponent(channel)}&since=${cursor}`;
-        if (order) q += `&order=${encodeURIComponent(order)}&access=${encodeURIComponent(access || '')}`;
-        if (token) q += `&token=${encodeURIComponent(token)}`;
-        const res = await api(q);
-        if (res && res.ok) {
-          if (isFirstPoll && cursor === 0) {
-            cursor = res.cursor || 0;
-            isFirstPoll = false;
-            return;
-          }
-          isFirstPoll = false;
-          if (res.cursor) cursor = Math.max(cursor, res.cursor);
-          if (Array.isArray(res.events)) {
-            for (const ev of res.events) {
-              onEvent({ event: ev.event, data: ev.data });
-            }
-          }
-        }
-      } catch (err) {}
-    };
     poll();
     pollTimer = setInterval(poll, 3000);
   };
@@ -1374,6 +1426,7 @@ function setupAdminRealtime(refresh) {
   // Auto-subscribe Admin Web Push
   registerPushSubscription('admin');
   const handledAdminOrders = new Set();
+  const handledPaymentAlarms = new Set();
 
   const updatePill = (status) => {
     const pill = $('#adminLivePill');
@@ -1404,23 +1457,26 @@ function setupAdminRealtime(refresh) {
       const ord = data;
       const isPaymentUpdate = ord && (ord._eventType === 'payment-update' || ord.paid === true);
 
-      // 1. Selesai Pembayaran dari Customer -> Bunyikan Alarm Kasir
+      // 1. Selesai Pembayaran dari Customer -> Bunyikan Alarm Kasir (dedup per orderNumber)
       if (isPaymentUpdate) {
-        const title = `💳 Pembayaran #${ord.orderNumber} Lunas!`;
-        const subText = `${ord.tableName || 'Meja'} • Total: ${money(ord.total || 0)}`;
-        toast(`💳 Pembayaran #${ord.orderNumber} Lunas (${ord.tableName || 'Meja'})`);
-        alarm.startAlarm('admin', 15);
-        showAlarmBanner(
-          title,
-          subText,
-          () => alarm.stopAlarm(),
-          () => {
-            alarm.stopAlarm();
-            if (ord.orderNumber) {
-              orderDetailModal(ord.orderNumber, refresh);
+        if (ord.orderNumber && !handledPaymentAlarms.has(ord.orderNumber)) {
+          handledPaymentAlarms.add(ord.orderNumber);
+          const title = `💳 Pembayaran #${ord.orderNumber} Lunas!`;
+          const subText = `${ord.tableName || 'Meja'} • Total: ${money(ord.total || 0)}`;
+          toast(`💳 Pembayaran #${ord.orderNumber} Lunas (${ord.tableName || 'Meja'})`);
+          alarm.startAlarm('admin', 15);
+          showAlarmBanner(
+            title,
+            subText,
+            () => alarm.stopAlarm(),
+            () => {
+              alarm.stopAlarm();
+              if (ord.orderNumber) {
+                orderDetailModal(ord.orderNumber, refresh);
+              }
             }
-          }
-        );
+          );
+        }
         refresh && refresh();
         return;
       }
@@ -1434,22 +1490,25 @@ function setupAdminRealtime(refresh) {
 
       // 3. Pesanan Baru Masuk (HANYA bila status NEW) -> Bunyikan Alarm Kasir
       if (event === 'admin-order' && ord && ord.status === 'NEW') {
-        handledAdminOrders.add(ord.orderNumber);
-        const title = `🔔 Pesanan Baru #${ord.orderNumber} (${ord.tableName || 'Meja'})`;
-        const totalStr = ord?.total ? ` • ${money(ord.total)}` : '';
-        toast(`🔔 ${title}${totalStr}`);
-        alarm.startAlarm('admin', 25, true);
-        showAlarmBanner(
-          title,
-          `Total: ${money(ord?.total || 0)} (${ord?.payment?.method === 'CASH' ? 'Bayar Tunai di Kasir' : 'QRIS'})`,
-          () => alarm.stopAlarm(),
-          () => {
-            alarm.stopAlarm();
-            if (ord?.orderNumber) {
-              orderDetailModal(ord.orderNumber, refresh);
+        if (!handledAdminOrders.has(ord.orderNumber)) {
+          handledAdminOrders.add(ord.orderNumber);
+          const title = `🔔 Pesanan Baru #${ord.orderNumber} (${ord.tableName || 'Meja'})`;
+          const totalStr = ord?.total ? ` • ${money(ord.total)}` : '';
+          toast(`🔔 ${title}${totalStr}`);
+          alarm.startAlarm('admin', 25, true);
+          const payMethod = ord?.payment?.method || ord?.paymentMethod;
+          showAlarmBanner(
+            title,
+            `Total: ${money(ord?.total || 0)} (${payMethod === 'CASH' ? 'Bayar Tunai di Kasir' : 'QRIS'})`,
+            () => alarm.stopAlarm(),
+            () => {
+              alarm.stopAlarm();
+              if (ord?.orderNumber) {
+                orderDetailModal(ord.orderNumber, refresh);
+              }
             }
-          }
-        );
+          );
+        }
         refresh && refresh();
 
         if ('Notification' in window && Notification.permission === 'granted') {
@@ -1481,19 +1540,21 @@ function setupAdminRealtime(refresh) {
   const backgroundReconciler = setInterval(async () => {
     try {
       const res = await api('/admin/orders?limit=10');
-      if (Array.isArray(res)) {
-        const newOrders = res.filter(o => o.status === 'NEW');
+      const list = Array.isArray(res) ? res : (res?.items || res?.orders || []);
+      if (list.length) {
+        const newOrders = list.filter(o => o.status === 'NEW');
         for (const ord of newOrders) {
           const ordNum = ord.orderNumber;
           const orderAgeMs = Date.now() - new Date(ord.createdAt || ord.created_at || Date.now()).getTime();
           if (orderAgeMs < 10 * 60 * 1000 && !handledAdminOrders.has(ordNum)) {
             handledAdminOrders.add(ordNum);
             const title = `🔔 Pesanan Baru #${ordNum} (${ord.tableName || 'Meja'})`;
+            const payMethod = ord?.payment?.method || ord?.paymentMethod;
             toast(title);
             alarm.startAlarm('admin', 25, true);
             showAlarmBanner(
               title,
-              `Total: ${money(ord.total || 0)} (${ord.paymentMethod === 'CASH' ? 'Bayar Tunai di Kasir' : 'QRIS'})`,
+              `Total: ${money(ord.total || 0)} (${payMethod === 'CASH' ? 'Bayar Tunai di Kasir' : 'QRIS'})`,
               () => alarm.stopAlarm(),
               () => {
                 alarm.stopAlarm();
@@ -1622,6 +1683,8 @@ async function menuPage(tableToken) {
 
   const updateGridOnly = () => { const container = $('#productGridContainer'); if (container) { container.innerHTML = renderGridContent(); bindGridEvents(); } $$('[data-cat]').forEach(b => b.classList.toggle('active', b.dataset.cat === cat)); };
   const updateCartViews = () => { const dCart = $('#desktopCartContainer'); if (dCart) { dCart.innerHTML = renderDesktopCartContent(); bindCartEvents(); } const mWrapper = $('#mobileCartBarWrapper'); if (mWrapper) { mWrapper.innerHTML = renderMobileCartBarContent(); } };
+  window.__ccOnCartChange = updateCartViews;
+  disposeOnLeave(() => { if (window.__ccOnCartChange === updateCartViews) window.__ccOnCartChange = null; });
   const search = $('#search'); if (search) search.oninput = e => { query = e.target.value; clearTimeout(search._t); search._t = setTimeout(updateGridOnly, 100); };
   $$('[data-cat]').forEach(b => b.onclick = () => { cat = b.dataset.cat; updateGridOnly(); });
 
@@ -1637,16 +1700,21 @@ async function productDetailPage(tableToken, productId) {
   const isStud = isStudent(getCart()); const hasDiscount = isStud && (p.studentPrice || p.price) < p.price;
 
   document.body.className = 'customer-body detail-body';
-  document.body.innerHTML = customerShell(`<main class="product-detail-page"><button class="floating-back" id="back" aria-label="Kembali">${icon('back', 20)}</button><div class="detail-photo">${productImage({ ...p, imageUrl: p.name === 'Iced Latte Gula Aren' ? '/assets/iced-detail.jpg' : p.imageUrl }, true)}</div><section class="detail-content"><div class="detail-title-row"><div><h1>${esc(p.name)}</h1><p>${esc(p.description)}</p></div><div style="text-align: right;">${hasDiscount ? `<span class="price-strike" style="font-size:13px;">${money(calcRegularUnitPrice())}</span><br>` : ''}<strong id="unitPriceDisplay" style="${hasDiscount ? 'color:#1b633a;' : ''}">${money(calcUnitPrice())}</strong>${hasDiscount ? `<br><span class="savings-chip">🎓 Harga Pelajar</span>` : ''}</div></div>${p.customizable ? `<div class="option-group"><div class="option-title"><b>Ukuran Gelas</b><span>Pilih salah satu</span></div><div class="option-pills">${['Regular', 'Large'].map(v => `<button type="button" data-size="${v}" class="option-pill ${options.size === v ? 'active' : ''}">${v}${v === 'Large' ? ' (+Rp5.000)' : ''}</button>`).join('')}</div></div><div class="option-group"><div class="option-title"><b>Tingkat Kemanisan (Gula)</b><span>Pilih salah satu</span></div><div class="option-pills">${['Normal', 'Less', 'Tanpa Gula'].map(v => `<button type="button" data-sweet="${v}" class="option-pill ${options.sweetness === v ? 'active' : ''}">${v === 'Less' ? 'Kurang (Less)' : v}</button>`).join('')}</div></div><div class="option-group"><div class="option-title"><b>Takaran Es</b><span>Pilih salah satu</span></div><div class="option-pills">${['Normal', 'Sedikit Es', 'Tanpa Es'].map(v => `<button type="button" data-ice="${v}" class="option-pill ${options.ice === v ? 'active' : ''}">${v}</button>`).join('')}</div></div>` : ''}<div class="detail-bottom"><div class="qty-row"><span>Jumlah Pesanan</span><div class="qty-control"><button id="minus" type="button" aria-label="Kurangi">${icon('minus', 16)}</button><b id="qtyDisplay">${quantity}</b><button id="plus" type="button" aria-label="Tambah">${icon('plus', 16)}</button></div></div><button id="addToCart" class="btn btn-primary btn-wide btn-large" ${p.isAvailable ? '' : 'disabled'}>${p.isAvailable ? `Tambah ke Keranjang • <span id="cartBtnPrice">${money(calcUnitPrice() * quantity)}</span>` : 'Menu Sedang Habis'}</button></div></section></main>`, { tableName: table.name, className: 'detail-shell' });
+  document.body.innerHTML = customerShell(`<main class="product-detail-page"><button class="floating-back" id="back" aria-label="Kembali">${icon('back', 20)}</button><div class="detail-photo">${productImage({ ...p, imageUrl: p.name === 'Iced Latte Gula Aren' ? '/assets/iced-detail.jpg' : p.imageUrl }, true)}</div><section class="detail-content"><div class="detail-title-row"><div><h1>${esc(p.name)}</h1><p>${esc(p.description)}</p></div><div style="text-align: right;">${hasDiscount ? `<span class="price-strike" style="font-size:13px;">${money(calcRegularUnitPrice())}</span><br>` : ''}<strong id="unitPriceDisplay" style="${hasDiscount ? 'color:#1b633a;' : ''}">${money(calcUnitPrice())}</strong>${hasDiscount ? `<br><span class="savings-chip">🎓 Harga Pelajar</span>` : ''}</div></div>${p.customizable ? `<div class="option-group"><div class="option-title"><b>Ukuran Gelas</b><span>Pilih salah satu</span></div><div class="option-pills">${['Regular', 'Large'].map(v => `<button type="button" data-size="${v}" class="option-pill ${options.size === v ? 'active' : ''}">${v}${v === 'Large' ? ' (+Rp5.000)' : ''}</button>`).join('')}</div></div><div class="option-group"><div class="option-title"><b>Tingkat Kemanisan (Gula)</b><span>Pilih salah satu</span></div><div class="option-pills">${['Normal', 'Less', 'Tanpa Gula'].map(v => `<button type="button" data-sweet="${v}" class="option-pill ${options.sweetness === v ? 'active' : ''}">${v === 'Less' ? 'Kurang (Less)' : v}</button>`).join('')}</div></div><div class="option-group"><div class="option-title"><b>Takaran Es</b><span>Pilih salah satu</span></div><div class="option-pills">${['Normal', 'Sedikit Es', 'Tanpa Es'].map(v => `<button type="button" data-ice="${v}" class="option-pill ${options.ice === v ? 'active' : ''}">${v}</button>`).join('')}</div></div>` : ''}<div class="option-group"><div class="option-title"><b>Catatan Tambahan</b><span>Opsional</span></div><input id="itemNote" type="text" maxlength="120" placeholder="Contoh: gulanya dipisah / jangan terlalu panas..." style="width:100%;padding:10px 12px;border:1px solid var(--line);border-radius:10px;font-size:13px;background:#fff;"></div><div class="detail-bottom"><div class="qty-row"><span>Jumlah Pesanan</span><div class="qty-control"><button id="minus" type="button" aria-label="Kurangi">${icon('minus', 16)}</button><b id="qtyDisplay">${quantity}</b><button id="plus" type="button" aria-label="Tambah">${icon('plus', 16)}</button></div></div><button id="addToCart" class="btn btn-primary btn-wide btn-large" ${p.isAvailable ? '' : 'disabled'}>${p.isAvailable ? `Tambah ke Keranjang • <span id="cartBtnPrice">${money(calcUnitPrice() * quantity)}</span>` : 'Menu Sedang Habis'}</button></div></section></main>`, { tableName: table.name, className: 'detail-shell' });
 
-  const updatePriceAndQty = () => { $('#unitPriceDisplay').textContent = money(calcUnitPrice()); $('#qtyDisplay').textContent = String(quantity); $('#cartBtnPrice').textContent = money(calcUnitPrice() * quantity); };
+  const updatePriceAndQty = () => {
+    const unitEl = $('#unitPriceDisplay'); if (unitEl) unitEl.textContent = money(calcUnitPrice());
+    const strikeEl = $('.price-strike'); if (strikeEl) strikeEl.textContent = money(calcRegularUnitPrice());
+    const qtyEl = $('#qtyDisplay'); if (qtyEl) qtyEl.textContent = String(quantity);
+    const cbp = $('#cartBtnPrice'); if (cbp) cbp.textContent = money(calcUnitPrice() * quantity);
+  };
   $('#back').onclick = () => nav(`/order/${encodeURIComponent(table.publicToken || tableToken)}/menu`);
   $$('[data-size]').forEach(b => b.onclick = () => { alarm.unlock(); options.size = b.dataset.size; $$('[data-size]').forEach(x => x.classList.toggle('active', x.dataset.size === options.size)); updatePriceAndQty(); });
   $$('[data-sweet]').forEach(b => b.onclick = () => { alarm.unlock(); options.sweetness = b.dataset.sweet; $$('[data-sweet]').forEach(x => x.classList.toggle('active', x.dataset.sweet === options.sweetness)); });
   $$('[data-ice]').forEach(b => b.onclick = () => { alarm.unlock(); options.ice = b.dataset.ice; $$('[data-ice]').forEach(x => x.classList.toggle('active', x.dataset.ice === options.ice)); });
   $('#minus').onclick = () => { alarm.unlock(); quantity = Math.max(1, quantity - 1); updatePriceAndQty(); };
   $('#plus').onclick = () => { alarm.unlock(); if (quantity >= 20) return toast('Maksimal 20 porsi.', true); quantity++; updatePriceAndQty(); };
-  $('#addToCart').onclick = () => { alarm.unlock(); if (!p.isAvailable) return; addCartItem(p, { quantity, options }); nav(`/order/${encodeURIComponent(table.publicToken || tableToken)}/menu`); };
+  $('#addToCart').onclick = () => { alarm.unlock(); if (!p.isAvailable) return; const note = ($('#itemNote')?.value || '').trim(); addCartItem(p, { quantity, options, note }); nav(`/order/${encodeURIComponent(table.publicToken || tableToken)}/menu`); };
 }
 
 async function cartPage() {
@@ -1660,7 +1728,7 @@ async function cartPage() {
     const hasUnavailable = cc.items.some(i => i.isAvailable === false);
     const fee = Math.round(sub * Number(settings.serviceFee || 0) / 100); const tax = Math.round((sub + fee) * Number(settings.taxPercent || 0) / 100); const total = sub + fee + tax;
     document.body.className = 'customer-body cart-body';
-    document.body.innerHTML = customerShell(`<main class="simple-customer-page"><div class="customer-page-title"><button id="back" class="circle-back" aria-label="Kembali">${icon('back', 18)}</button><h1>Keranjang Belanja</h1></div><div id="cartRoleBox">${customerRoleSwitcher(cc)}</div>${hasUnavailable ? `<div style="background:#fef2f2;border:1px solid #fecaca;color:#991b1b;padding:12px 16px;border-radius:12px;margin-bottom:12px;font-size:12.5px;display:flex;align-items:center;gap:10px;"><span>⚠️</span><div><b>Perhatian:</b> Ada menu yang kehabisan stok di keranjang Anda. Harap hapus menu bertanda merah untuk melanjutkan pembayaran.</div></div>` : ''}${savings > 0 ? `<div class="student-savings-banner"><div class="banner-icon">🎉</div><div class="banner-text"><b>Kamu Hemat ${money(savings)} dengan Harga Pelajar!</b><small>Pastikan membawa Kartu Pelajar / KTM saat pembayaran atau pengambilan pesanan.</small></div></div>` : ''}${cc.items.length ? `<section class="cart-list">${cc.items.map((i, idx) => `<article class="cart-row"><img src="${esc(i.imageUrl || '/assets/iced-latte.jpg')}" alt=""><div class="cart-row-main"><div class="cart-row-title"><b>${esc(i.name)}</b><button data-remove="${idx}" class="plain-icon danger" aria-label="Hapus">${icon('trash', 16)}</button></div>${i.isAvailable === false ? '<span class="badge-soldout-chip">⚠️ Stok Habis</span>' : ''}<small>${esc(optionSummary(i))}</small><div style="display:flex;align-items:center;gap:6px;"><strong class="item-price">${money(i.price)}</strong>${i.savings ? `<small style="color:#2c8b5b;font-weight:700;font-size:11px;">(Hemat ${money(i.savings)})</small>` : ''}</div></div><div class="qty-control"><button data-minus="${idx}" aria-label="Kurang">${icon('minus', 14)}</button><b>${i.quantity}</b><button data-plus="${idx}" aria-label="Tambah">${icon('plus', 14)}</button></div></article>`).join('')}</section><section class="payment-summary"><h3>Rincian Pembayaran</h3>${savings > 0 ? `<div><span>Subtotal Reguler</span><span style="text-decoration:line-through;color:var(--muted);">${money(regSub)}</span></div><div class="student-savings-row"><span>🎉 Subsidi Harga Pelajar</span><strong>- ${money(savings)}</strong></div>` : ''}<div><span>Subtotal</span><b>${money(sub)}</b></div>${fee ? `<div><span>Biaya Layanan (${settings.serviceFee}%)</span><b>${money(fee)}</b></div>` : ''}${tax ? `<div><span>Pajak (${settings.taxPercent}%)</span><b>${money(tax)}</b></div>` : ''}<hr><div class="summary-total"><span>Total Bayar</span><strong>${money(total)}</strong></div></section><div class="sticky-customer-cta">${hasUnavailable ? `<button type="button" class="btn btn-primary btn-wide btn-large" disabled style="opacity:0.6;cursor:not-allowed;">Hapus Menu Habis untuk Lanjut</button>` : `<a class="btn btn-primary btn-wide btn-large" data-nav href="/checkout">Lanjut ke Pembayaran • ${money(total)}</a>`}</div>` : `<section class="empty-page">${icon('cart', 44)}<h2>Keranjang masih kosong</h2><p>Yuk, pilih menu favoritmu di Cafe Campus.</p><a class="btn btn-primary btn-large" data-nav href="/order/${encodeURIComponent(cc.tableToken)}/menu">Lihat Menu</a></section>`}</main>`, { tableName: cc.tableName, className: 'simple-shell' });
+    document.body.innerHTML = customerShell(`<main class="simple-customer-page"><div class="customer-page-title"><button id="back" class="circle-back" aria-label="Kembali">${icon('back', 18)}</button><h1>Keranjang Belanja</h1></div><div id="cartRoleBox">${customerRoleSwitcher(cc)}</div>${hasUnavailable ? `<div style="background:#fef2f2;border:1px solid #fecaca;color:#991b1b;padding:12px 16px;border-radius:12px;margin-bottom:12px;font-size:12.5px;display:flex;align-items:center;gap:10px;"><span>⚠️</span><div><b>Perhatian:</b> Ada menu yang kehabisan stok di keranjang Anda. Harap hapus menu bertanda merah untuk melanjutkan pembayaran.</div></div>` : ''}${savings > 0 ? `<div class="student-savings-banner"><div class="banner-icon">🎉</div><div class="banner-text"><b>Kamu Hemat ${money(savings)} dengan Harga Pelajar!</b><small>Pastikan membawa Kartu Pelajar / KTM saat pembayaran atau pengambilan pesanan.</small></div></div>` : ''}${cc.items.length ? `<section class="cart-list">${cc.items.map((i, idx) => `<article class="cart-row"><img src="${esc(i.imageUrl || '/assets/iced-latte.jpg')}" alt=""><div class="cart-row-main"><div class="cart-row-title"><b>${esc(i.name)}</b><button data-remove="${idx}" class="plain-icon danger" aria-label="Hapus">${icon('trash', 16)}</button></div>${i.isAvailable === false ? '<span class="badge-soldout-chip">⚠️ Stok Habis</span>' : ''}<small>${esc([optionSummary(i), i.note ? `Catatan: ${i.note}` : ''].filter(Boolean).join(' • '))}</small><div style="display:flex;align-items:center;gap:6px;"><strong class="item-price">${money(i.price)}</strong>${i.savings ? `<small style="color:#2c8b5b;font-weight:700;font-size:11px;">(Hemat ${money(i.savings)})</small>` : ''}</div></div><div class="qty-control"><button data-minus="${idx}" aria-label="Kurang">${icon('minus', 14)}</button><b>${i.quantity}</b><button data-plus="${idx}" aria-label="Tambah">${icon('plus', 14)}</button></div></article>`).join('')}</section><section class="payment-summary"><h3>Rincian Pembayaran</h3>${savings > 0 ? `<div><span>Subtotal Reguler</span><span style="text-decoration:line-through;color:var(--muted);">${money(regSub)}</span></div><div class="student-savings-row"><span>🎉 Subsidi Harga Pelajar</span><strong>- ${money(savings)}</strong></div>` : ''}<div><span>Subtotal</span><b>${money(sub)}</b></div>${fee ? `<div><span>Biaya Layanan (${settings.serviceFee}%)</span><b>${money(fee)}</b></div>` : ''}${tax ? `<div><span>Pajak (${settings.taxPercent}%)</span><b>${money(tax)}</b></div>` : ''}<hr><div class="summary-total"><span>Total Bayar</span><strong>${money(total)}</strong></div></section><div class="sticky-customer-cta">${hasUnavailable ? `<button type="button" class="btn btn-primary btn-wide btn-large" disabled style="opacity:0.6;cursor:not-allowed;">Hapus Menu Habis untuk Lanjut</button>` : `<a class="btn btn-primary btn-wide btn-large" data-nav href="/checkout">Lanjut ke Pembayaran • ${money(total)}</a>`}</div>` : `<section class="empty-page">${icon('cart', 44)}<h2>Keranjang masih kosong</h2><p>Yuk, pilih menu favoritmu di Cafe Campus.</p><a class="btn btn-primary btn-large" data-nav href="/order/${encodeURIComponent(cc.tableToken)}/menu">Lihat Menu</a></section>`}</main>`, { tableName: cc.tableName, className: 'simple-shell' });
     $('#back').onclick = () => nav(`/order/${encodeURIComponent(cc.tableToken)}/menu`);
     $$('[data-set-role]').forEach(btn => { btn.onclick = () => { alarm.unlock(); const role = btn.dataset.setRole; let curr = getCart(); curr.customerType = role; recalculateCartItems(curr, products); setCart(curr); toast(role === 'STUDENT' ? '🎓 Mode Pelajar aktif: Harga spesial diterapkan!' : '☕ Mode Pelanggan Umum aktif'); renderCartView(); }; });
     $$('[data-minus]').forEach(b => b.onclick = () => { alarm.unlock(); const curr = getCart(), i = +b.dataset.minus; curr.items[i].quantity--; if (curr.items[i].quantity <= 0) curr.items.splice(i, 1); setCart(curr); renderCartView(); });
@@ -1712,6 +1780,7 @@ async function openLiveCameraModal(onCapture) {
     }
   };
   const stopStream = () => { if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; } };
+  d._onClose = stopStream;
   await startStream();
 
   closeBtn.onclick = () => { stopStream(); d.remove(); };
@@ -1726,7 +1795,7 @@ async function openLiveCameraModal(onCapture) {
     }
     canvas.width = w; canvas.height = h;
     const ctx = canvas.getContext('2d');
-    if (facingMode === 'user') { ctx.translate(canvas.width, 0); ctx.scale(-1, 1); }
+    // Jangan mirror hasil foto KTM agar teks NIM & jurusan terbaca normal oleh Gemini AI
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
     const photoData = canvas.toDataURL('image/jpeg', 0.82);
     stopStream(); d.remove(); onCapture(photoData);
@@ -1754,6 +1823,7 @@ async function openLiveFaceModal(onCapture) {
     }
   };
   const stopStream = () => { if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; } };
+  d._onClose = stopStream;
   await startStream();
 
   closeBtn.onclick = () => { stopStream(); d.remove(); };
@@ -2055,7 +2125,7 @@ async function checkoutPage() {
         <div><b>Anti-Sybil Quota:</b> Diskon pelajar dibatasi maksimal 1 pesanan per hari per identitas (NIM/KTM) untuk mencegah penyalahgunaan.</div>
       </div>
     </div>
-  ` : ''}<div class="checkout-order-card"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;"><h3 style="margin:0;">Ringkasan Pesanan (${esc(c.tableName || 'Meja')})</h3><span class="${isStud ? 'badge-role-student' : 'badge-role-regular'}">${isStud ? '🎓 Pelajar' : '☕ Umum'}</span></div>${c.items.map(i => `<div class="checkout-item"><div><b>${i.quantity}x ${esc(i.name)}</b>${i.isAvailable === false ? '<span class="badge-soldout-chip" style="display:inline-block;margin-left:6px;">⚠️ Habis</span>' : ''}<small>${esc(optionSummary(i))}</small>${i.savings ? `<small style="color:#2c8b5b;display:block;font-weight:700;">Hemat ${money(i.savings)}</small>` : ''}</div><strong>${money(i.price * i.quantity)}</strong></div>`).join('')}<div class="payment-summary compact">${savings > 0 ? `<div><span>Subtotal Reguler</span><span style="text-decoration:line-through;color:var(--muted);">${money(regSub)}</span></div><div class="student-savings-row"><span>🎉 Subsidi Harga Pelajar</span><strong>- ${money(savings)}</strong></div>` : ''}<div><span>Subtotal</span><b>${money(sub)}</b></div>${fee ? `<div><span>Biaya Layanan (${settings.serviceFee}%)</span><b>${money(fee)}</b></div>` : ''}${tax ? `<div><span>Pajak (${settings.taxPercent}%)</span><b>${money(tax)}</b></div>` : ''}<hr><div class="summary-total"><span>Total Pembayaran</span><strong>${money(total)}</strong></div></div></div></section><section class="payment-methods"><h3>Pilih Metode Pembayaran</h3><div id="paymentChoiceList">${settings.qrisEnabled !== false ? `<button type="button" class="payment-choice ${method === 'QRIS' || method === 'QRIS_DEMO' ? 'selected' : ''}" data-pay="QRIS"><div class="payment-choice-icon qris-icon">QR</div><div><b>QRIS Instan (Wisata Niaga Campus)</b><span>Scan &amp; Upload Bukti via BCA, Mandiri, BRI, BNI, GoPay, OVO, ShopeePay, DANA, bale by BTN</span></div><i></i></button>` : ''}${settings.cashEnabled !== false ? `<button type="button" class="payment-choice ${method === 'CASH' ? 'selected' : ''}" data-pay="CASH"><div class="payment-choice-icon">${icon('cart', 19)}</div><div><b>Bayar di Kasir (Tunai)</b><span>Lakukan pembayaran langsung ke kasir sebelum atau sesudah pesanan siap</span></div><i></i></button>` : ''}</div><div class="demo-payment-note" style="font-size:12px;color:var(--muted);background:rgba(0,0,0,0.03);padding:10px 14px;border-radius:10px;margin-top:10px;line-height:1.5;">🛡️ <b>Anti-Fraud &amp; Keamanan Transaksi:</b> Pembayaran QRIS terhubung ke QRIS resmi <b>WISATA NIAGA CAMPUS</b> (bale by BTN) dengan verifikasi otomatis AI Scanner &amp; audit kasir.</div><button id="place" class="btn btn-primary btn-wide btn-large" ${hasUnavailableItem ? 'disabled style="opacity:0.6;cursor:not-allowed;"' : ''}>${hasUnavailableItem ? 'Menu Habis — Cek Keranjang' : `Konfirmasi Pesanan • ${money(total)}`}</button></section></div></main>`, { tableName: c.tableName, className: 'simple-shell' });
+  ` : ''}<div class="checkout-order-card"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;"><h3 style="margin:0;">Ringkasan Pesanan (${esc(c.tableName || 'Meja')})</h3><span class="${isStud ? 'badge-role-student' : 'badge-role-regular'}">${isStud ? '🎓 Pelajar' : '☕ Umum'}</span></div>${c.items.map(i => `<div class="checkout-item"><div><b>${i.quantity}x ${esc(i.name)}</b>${i.isAvailable === false ? '<span class="badge-soldout-chip" style="display:inline-block;margin-left:6px;">⚠️ Habis</span>' : ''}<small>${esc([optionSummary(i), i.note ? `Catatan: ${i.note}` : ''].filter(Boolean).join(' • '))}</small>${i.savings ? `<small style="color:#2c8b5b;display:block;font-weight:700;">Hemat ${money(i.savings)}</small>` : ''}</div><strong>${money(i.price * i.quantity)}</strong></div>`).join('')}<div class="payment-summary compact">${savings > 0 ? `<div><span>Subtotal Reguler</span><span style="text-decoration:line-through;color:var(--muted);">${money(regSub)}</span></div><div class="student-savings-row"><span>🎉 Subsidi Harga Pelajar</span><strong>- ${money(savings)}</strong></div>` : ''}<div><span>Subtotal</span><b>${money(sub)}</b></div>${fee ? `<div><span>Biaya Layanan (${settings.serviceFee}%)</span><b>${money(fee)}</b></div>` : ''}${tax ? `<div><span>Pajak (${settings.taxPercent}%)</span><b>${money(tax)}</b></div>` : ''}<hr><div class="summary-total"><span>Total Pembayaran</span><strong>${money(total)}</strong></div></div></div></section><section class="payment-methods"><h3>Pilih Metode Pembayaran</h3><div id="paymentChoiceList">${settings.qrisEnabled !== false ? `<button type="button" class="payment-choice ${method === 'QRIS' || method === 'QRIS_DEMO' ? 'selected' : ''}" data-pay="QRIS"><div class="payment-choice-icon qris-icon">QR</div><div><b>QRIS Instan (Wisata Niaga Campus)</b><span>Scan &amp; Upload Bukti via BCA, Mandiri, BRI, BNI, GoPay, OVO, ShopeePay, DANA, bale by BTN</span></div><i></i></button>` : ''}${settings.cashEnabled !== false ? `<button type="button" class="payment-choice ${method === 'CASH' ? 'selected' : ''}" data-pay="CASH"><div class="payment-choice-icon">${icon('cart', 19)}</div><div><b>Bayar di Kasir (Tunai)</b><span>Lakukan pembayaran langsung ke kasir sebelum atau sesudah pesanan siap</span></div><i></i></button>` : ''}</div>${hasTobacco ? `<div class="demo-payment-note" style="background:#fff7ed;border:1px solid #fdba74;color:#9a3412;padding:12px 14px;border-radius:10px;margin-top:10px;"><label style="display:block;font-size:12.5px;font-weight:700;margin-bottom:6px;">🔞 Verifikasi Usia Produk Tembakau (Wajib ≥ 21 Tahun)</label><input id="customerBirthDate" type="date" value="${esc(c.studentInfo?.birthDate || '')}" max="${new Date().toISOString().slice(0, 10)}" style="width:100%;padding:9px 11px;border:1px solid #f59e0b;border-radius:8px;font-size:13px;background:#fff;"><small style="display:block;margin-top:4px;font-size:11px;color:#b45309;">Tanggal lahir diperlukan sesuai regulasi produk tembakau.</small></div>` : ''}<div class="demo-payment-note" style="font-size:12px;color:var(--muted);background:rgba(0,0,0,0.03);padding:10px 14px;border-radius:10px;margin-top:10px;line-height:1.5;">🛡️ <b>Anti-Fraud &amp; Keamanan Transaksi:</b> Pembayaran QRIS terhubung ke QRIS resmi <b>WISATA NIAGA CAMPUS</b> (bale by BTN) dengan verifikasi otomatis AI Scanner &amp; audit kasir.</div><button id="place" class="btn btn-primary btn-wide btn-large" ${hasUnavailableItem ? 'disabled style="opacity:0.6;cursor:not-allowed;"' : ''}>${hasUnavailableItem ? 'Menu Habis — Cek Keranjang' : `Konfirmasi Pesanan • ${money(total)}`}</button></section></div></main>`, { tableName: c.tableName, className: 'simple-shell' });
 
   $('#back').onclick = () => nav('/cart');
   $$('[data-pay]').forEach(b => b.onclick = () => { alarm.unlock(); method = b.dataset.pay; $$('[data-pay]').forEach(x => x.classList.toggle('selected', x.dataset.pay === method)); });
@@ -2114,6 +2184,8 @@ async function checkoutPage() {
           const parsed = res.data;
           c.studentInfo = { ...parsed, studentPhoto: studentPhotoData, facePhoto: studentFacePhotoData };
           setCart(c);
+          const bdayInput = $('#customerBirthDate');
+          if (bdayInput && parsed.birthDate && !bdayInput.value) bdayInput.value = parsed.birthDate;
 
           if (extractedBox) {
             extractedBox.innerHTML = renderExtractedKtmCard(parsed);
@@ -2158,9 +2230,34 @@ async function checkoutPage() {
         const isRejection = err.status === 422 || errData.isValidKtm === false || /bukan kartu tanda mahasiswa|bukan ktm|kartu ditolak|kartu pelajar|peserta didik|sekolah|kis|bpjs/i.test(err.message);
 
         if (isRejection) {
-          // Kartu BUKAN KTM Mahasiswa -> DITOLAK
+          // Kartu BUKAN KTM Mahasiswa -> DITOLAK & reset total langkah 1 & 2
+          studentPhotoData = null;
+          studentFacePhotoData = null;
           c.studentInfo = null;
           setCart(c);
+
+          if (step1Pill) {
+            step1Pill.className = 'step-badge-pill active';
+            const num = $('.step-num', step1Pill);
+            if (num) num.textContent = '1';
+          }
+          if (step2Pill) {
+            step2Pill.className = 'step-badge-pill locked';
+            const num = $('.step-num', step2Pill);
+            if (num) num.textContent = '2';
+          }
+          if (badgeKtmStatus) badgeKtmStatus.textContent = 'Ditolak';
+          if (badgeFaceStatus) {
+            badgeFaceStatus.textContent = 'Wajib';
+            badgeFaceStatus.style.background = '#fef3c7';
+            badgeFaceStatus.style.color = '#b45309';
+            badgeFaceStatus.style.borderColor = '#fcd34d';
+          }
+          if (step2FaceSection) step2FaceSection.style.display = 'none';
+          if (faceViewport) {
+            faceViewport.classList.remove('has-face');
+            faceViewport.innerHTML = `<div class="face-placeholder" id="facePlaceholder"><div class="face-icon">👤</div><b>Foto Wajah Belum Diambil</b><small>Klik tombol di bawah untuk membuka kamera selfie depan</small></div>`;
+          }
 
           const rejectionMsg = errData.message || errData.error || err.message;
           const detectedTitle = errData.detectedTitle || errData.cardType || 'Kartu Bukan KTM';
@@ -2256,6 +2353,7 @@ async function checkoutPage() {
       btnUpload.onclick = () => fileInput.click();
       fileInput.onchange = async (e) => {
         const file = e.target.files?.[0];
+        e.target.value = '';
         if (file) {
           try {
             const compressed = await compressImage(file, 900, 0.85);
@@ -2282,6 +2380,7 @@ async function checkoutPage() {
     if (faceDirectInput) {
       faceDirectInput.onchange = async (e) => {
         const file = e.target.files?.[0];
+        e.target.value = '';
         if (file) {
           try {
             const compressed = await compressImage(file, 640, 0.82);
@@ -2304,6 +2403,11 @@ async function checkoutPage() {
     alarm.unlock(); const btn = $('#place');
     if (c.items.some(i => i.isAvailable === false)) {
       return toast('Ada menu yang kehabisan stok di keranjang Anda. Silakan kembali dan hapus item tersebut.', true);
+    }
+    const customerBirthDate = ($('#customerBirthDate')?.value || c.studentInfo?.birthDate || '').trim() || null;
+    if (hasTobacco && !customerBirthDate) {
+      $('#customerBirthDate')?.focus();
+      return toast('🔞 Untuk membeli produk tembakau/rokok, masukkan tanggal lahir Anda (wajib minimal 21 tahun).', true);
     }
     let studentData = null;
 
@@ -2338,7 +2442,7 @@ async function checkoutPage() {
         facultyName: c.studentInfo.facultyName || null,
         facultyColor: c.studentInfo.facultyColor || null,
         studyProgram: c.studentInfo.studyProgram || 'Sistem Informasi',
-        birthDate: c.studentInfo.birthDate || '2004-05-14'
+        birthDate: customerBirthDate
       };
       c.studentInfo = studentData; setCart(c);
     }
@@ -2351,8 +2455,9 @@ async function checkoutPage() {
           tableToken: c.tableToken,
           customerType: isStud ? 'STUDENT' : 'REGULAR',
           studentInfo: studentData,
+          customerBirthDate,
           parentOrder: addTo ? { orderNumber: addTo.orderNumber, accessToken: addTo.accessToken } : undefined,
-          items: c.items.map(i => ({ productId: i.productId, quantity: i.quantity, options: i.options })),
+          items: c.items.map(i => ({ productId: i.productId, quantity: i.quantity, options: i.options, note: i.note || '' })),
           paymentMethod: method,
           idempotencyKey: idem
         })
@@ -2369,8 +2474,7 @@ async function checkoutPage() {
       clearCart();
       if (addTo) clearAddTo();
       
-      if (r.paymentUrl) window.location.href = r.paymentUrl;
-      else nav('/track/' + targetOrderNumber);
+      nav('/track/' + encodeURIComponent(targetOrderNumber));
     } catch (e) {
       toast(e.message, true);
       btn.disabled = false;
@@ -2502,6 +2606,7 @@ function generateMockReceiptCanvas(o) {
 }
 
 async function paySimulatorPage(orderNumber) {
+  const urlAccess = new URLSearchParams(location.search).get('access') || sessionStorage.getItem('cc_access_' + orderNumber) || '';
   document.body.className = 'customer-body pay-portal-body';
   document.body.innerHTML = `
     <div class="pay-portal-page">
@@ -2515,16 +2620,22 @@ async function paySimulatorPage(orderNumber) {
     </div>
   `;
 
-  let info;
+  let info, settings = {};
   try {
-    info = await api('/orders/' + encodeURIComponent(orderNumber) + '/pay-info');
+    const q = urlAccess ? `?access=${encodeURIComponent(urlAccess)}` : '';
+    const [payRes, pubSettings] = await Promise.all([
+      api('/orders/' + encodeURIComponent(orderNumber) + '/pay-info' + q),
+      api('/public/settings').catch(() => ({}))
+    ]);
+    info = payRes;
+    settings = pubSettings || {};
   } catch (err) {
     document.body.innerHTML = `
       <div class="pay-portal-page">
         <div class="pay-portal-card" style="text-align:center;padding:32px 20px;">
           <div style="font-size:48px;margin-bottom:12px;">⚠️</div>
           <h2 style="font-size:20px;font-weight:800;color:#0f172a;margin:0 0 8px;">Pesanan Tidak Ditemukan</h2>
-          <p style="color:#64748b;font-size:14px;margin:0 0 20px;">${esc(err.message || 'Data pembayaran tidak tersedia atau telah kadaluarsa.')}</p>
+          <p style="color:#64748b;font-size:14px;margin:0 0 20px;">${esc(err.message || 'Data pembayaran tidak tersedia atau akses ditolak.')}</p>
           <a class="btn btn-primary" data-nav href="/">Kembali ke Beranda</a>
         </div>
       </div>
@@ -2532,9 +2643,11 @@ async function paySimulatorPage(orderNumber) {
     return;
   }
 
-  if (info.accessToken) {
-    sessionStorage.setItem('cc_access_' + orderNumber, info.accessToken);
+  const accessToken = urlAccess || info.accessToken || '';
+  if (accessToken) {
+    sessionStorage.setItem('cc_access_' + orderNumber, accessToken);
   }
+  const isDemoMode = Boolean(settings.demoMode || info.demoMode);
 
   const renderPortal = () => {
     if (info.paymentStatus === 'PAID') {
@@ -2594,18 +2707,22 @@ async function paySimulatorPage(orderNumber) {
             </div>
 
             <div class="pay-actions-group" style="display:flex;flex-direction:column;gap:10px;">
-              <button type="button" class="btn btn-primary btn-wide btn-large" id="btnPayPortalSimulate" style="background:#16a34a;border-color:#16a34a;font-weight:800;font-size:15px;box-shadow:0 4px 14px rgba(22,163,74,0.3);">
-                ⚡ Konfirmasi Bayar Sekarang (Instan)
-              </button>
+              ${isDemoMode ? `
+                <button type="button" class="btn btn-primary btn-wide btn-large" id="btnPayPortalSimulate" style="background:#16a34a;border-color:#16a34a;font-weight:800;font-size:15px;box-shadow:0 4px 14px rgba(22,163,74,0.3);">
+                  ⚡ Konfirmasi Bayar Sekarang (Instan)
+                </button>
+              ` : ''}
 
-              <button type="button" class="btn btn-soft btn-wide" id="btnPayPortalProof" style="font-weight:700;">
+              <button type="button" class="btn btn-primary btn-wide" id="btnPayPortalProof" style="font-weight:700;">
                 📸 Upload Screenshot Struk Bank / E-Wallet
               </button>
               <input type="file" id="portalProofInput" accept="image/*" style="display:none;">
 
-              <button type="button" class="btn btn-soft btn-wide" id="btnPayPortalAiTest" style="font-size:12px;color:#475569;">
-                🧪 Uji Coba Upload Struk Digital (AI Forensik)
-              </button>
+              ${isDemoMode ? `
+                <button type="button" class="btn btn-soft btn-wide" id="btnPayPortalAiTest" style="font-size:12px;color:#475569;">
+                  🧪 Uji Coba Upload Struk Digital (AI Forensik)
+                </button>
+              ` : ''}
 
               <a class="btn btn-soft btn-wide" data-nav href="/track/${encodeURIComponent(orderNumber)}" style="margin-top:6px;text-decoration:none;font-size:12.5px;color:#64748b;text-align:center;">
                 📱 Buka Halaman Status Pesanan Meja
@@ -2617,7 +2734,7 @@ async function paySimulatorPage(orderNumber) {
               <div class="scan-hud-body">
                 <div class="spinner"></div>
                 <b>⚡ Google Gemini AI memverifikasi struk...</b>
-                <small>Mengecek keaslian merchant WISATA NIAGA CAMPUS & nominal.</small>
+                <small>Mengecek keaslian merchant WISATA NIAGA CAMPUS &amp; nominal.</small>
               </div>
             </div>
 
@@ -2638,7 +2755,7 @@ async function paySimulatorPage(orderNumber) {
         try {
           await api('/demo/payments/' + encodeURIComponent(orderNumber) + '/pay', {
             method: 'POST',
-            body: JSON.stringify({ accessToken: info.accessToken })
+            body: JSON.stringify({ accessToken })
           });
           info.paymentStatus = 'PAID';
           alarm.playReadyChime();
@@ -2660,6 +2777,7 @@ async function paySimulatorPage(orderNumber) {
       btnProof.onclick = () => fileIn.click();
       fileIn.onchange = async (e) => {
         const file = e.target.files?.[0];
+        e.target.value = '';
         if (!file) return;
         try {
           alarm.unlock();
@@ -2667,7 +2785,7 @@ async function paySimulatorPage(orderNumber) {
           const compressed = await compressImage(file, 1000, 0.88);
           const res = await api('/orders/' + encodeURIComponent(orderNumber) + '/payment-proof', {
             method: 'POST',
-            body: JSON.stringify({ accessToken: info.accessToken, proofImage: compressed })
+            body: JSON.stringify({ accessToken, proofImage: compressed })
           });
           if (hud) hud.style.display = 'none';
           toast(res.message || '✅ Bukti transfer berhasil diunggah!');
@@ -2690,7 +2808,7 @@ async function paySimulatorPage(orderNumber) {
           const receiptDataUrl = generateMockReceiptCanvas(info);
           const res = await api('/orders/' + encodeURIComponent(orderNumber) + '/payment-proof', {
             method: 'POST',
-            body: JSON.stringify({ accessToken: info.accessToken, proofImage: receiptDataUrl })
+            body: JSON.stringify({ accessToken, proofImage: receiptDataUrl })
           });
           if (hud) hud.style.display = 'none';
           toast(res.message || '✅ Struk digital berhasil diunggah & diverifikasi AI!');
@@ -2709,14 +2827,25 @@ async function paySimulatorPage(orderNumber) {
 }
 
 async function trackPage(orderNumber) {
-  const access = sessionStorage.getItem('cc_access_' + orderNumber);
+  const urlAccess = new URLSearchParams(location.search).get('access') || '';
+  let access = urlAccess || sessionStorage.getItem('cc_access_' + orderNumber) || '';
+  if (!access) {
+    const act = getActiveOrder();
+    if (act && act.orderNumber === orderNumber && act.accessToken) access = act.accessToken;
+  }
   if (!access) {
     document.body.innerHTML = customerShell(`<main class="empty-page"><h2>Akses pesanan tidak ditemukan</h2><p>Buka status pesanan dari browser yang digunakan saat melakukan pemesanan.</p><a class="btn btn-primary" data-nav href="/">Kembali ke Beranda</a></main>`);
     return;
   }
-  let o = await api('/orders/' + encodeURIComponent(orderNumber) + '?access=' + encodeURIComponent(access));
+  sessionStorage.setItem('cc_access_' + orderNumber, access);
+  const [oInit, trackSettings] = await Promise.all([
+    api('/orders/' + encodeURIComponent(orderNumber) + '?access=' + encodeURIComponent(access)),
+    api('/public/settings').catch(() => ({}))
+  ]);
+  let o = oInit;
+  const isDemoMode = Boolean(o.demoMode || trackSettings?.demoMode);
   if (!o.parentOrderNumber) updateActiveOrder({ orderNumber: o.orderNumber, accessToken: access, status: o.status, tableName: o.tableName, tableToken: sessionStorage.getItem('cc_table_' + orderNumber) || o.tableNumber });
-  let readyAlarmTriggered = false; let currentScreenMode = '';
+  let readyAlarmTriggered = false; let currentScreenMode = ''; let selectedRating = 0; let isUploadingProof = false; let lastTrackSnap = '';
   
   // 1. Wake Lock API: jaga agar layar HP tidak mati saat customer menunggu pesanan
   let wakeLockObj = null;
@@ -2786,23 +2915,31 @@ async function trackPage(orderNumber) {
     sendSWNotif();
   };
 
+  const getMenuFallbackUrl = () => {
+    const tt = sessionStorage.getItem('cc_table_' + orderNumber) || o.tableToken || getCart().tableToken || (isDemoMode ? 'demo-table-01' : '');
+    return tt ? `/order/${encodeURIComponent(tt)}/menu` : '/';
+  };
+
   const renderReadyScreen = () => {
-    currentScreenMode = 'ready'; triggerReadyAlarm();
+    triggerReadyAlarm();
+    if (currentScreenMode === 'ready') return;
+    currentScreenMode = 'ready';
     document.body.className = 'customer-body ready-body pulse-bg';
     document.body.innerHTML = `<main class="ready-page"><div class="ready-top-brand">${brandMark(36)}<b>Cafe Campus</b></div><div class="ready-center"><div class="ready-check">${icon('check', 44)}</div><span>PESANAN SELESAI DIRACIK</span><h1>Pesanan Siap!</h1><p>Racikan spesial barista kami telah siap dinikmati.</p><div class="pickup-card"><small>KODE AMBIL PESANAN</small><strong>#${esc(o.orderNumber)}</strong><div>${icon('table', 16)} ${esc(o.tableName)}</div></div><p class="ready-note">Silakan ambil pesanan Anda di counter pick-up barista terdekat dengan menunjukkan layar ini.</p><button class="btn btn-primary btn-large btn-wide" id="backMenu">Saya Menuju Kasir</button></div></main>`;
-    $('#backMenu').onclick = () => { alarm.stopAlarm(); nav(`/order/${encodeURIComponent(sessionStorage.getItem('cc_table_' + orderNumber) || 'demo-table-01')}/menu`); };
+    $('#backMenu').onclick = () => { alarm.stopAlarm(); nav(getMenuFallbackUrl()); };
   };
 
   const renderCompletedScreen = () => {
+    if (currentScreenMode === 'completed') return;
     currentScreenMode = 'completed'; localStorage.removeItem('cc_active_order'); document.body.className = 'customer-body complete-body';
-    document.body.innerHTML = customerShell(`<main class="complete-page"><div class="heart-orb">♡</div><h1>Terima Kasih!</h1><p>Semoga harimu menyenangkan ditemani sajian nikmat dari Cafe Campus.</p><div class="complete-summary"><small>RINGKASAN PESANAN</small><div><span>${esc(o.items.map(i => `${i.productName} x${i.quantity}`).join(', '))}</span><b>Selesai</b></div></div><div class="rating-card"><b>Bagaimana pengalaman kuliner Anda hari ini?</b><div class="stars">${[1, 2, 3, 4, 5].map(i => `<button data-star="${i}" aria-label="Bintang ${i}">${icon('star', 26)}</button>`).join('')}</div><small>Nilai kami untuk terus memberikan yang terbaik!</small></div><button id="orderAgain" class="btn btn-primary btn-wide btn-large">Pesan Lagi</button></main>`, { tableName: o.tableName, className: 'simple-shell' });
-    $$('[data-star]').forEach(b => b.onclick = () => { alarm.unlock(); const n = +b.dataset.star; $$('[data-star]').forEach((x, i) => x.classList.toggle('active', i < n)); toast('Terima kasih atas penilaiannya!'); });
-    $('#orderAgain').onclick = () => { alarm.stopAlarm(); nav(`/order/${encodeURIComponent(sessionStorage.getItem('cc_table_' + orderNumber) || 'demo-table-01')}/menu`); };
+    document.body.innerHTML = customerShell(`<main class="complete-page"><div class="heart-orb">♡</div><h1>Terima Kasih!</h1><p>Semoga harimu menyenangkan ditemani sajian nikmat dari Cafe Campus.</p><div class="complete-summary"><small>RINGKASAN PESANAN</small><div><span>${esc(o.items.map(i => `${i.productName} x${i.quantity}`).join(', '))}</span><b>Selesai</b></div></div><div class="rating-card"><b>Bagaimana pengalaman kuliner Anda hari ini?</b><div class="stars">${[1, 2, 3, 4, 5].map(i => `<button data-star="${i}" class="${i <= selectedRating ? 'active' : ''}" aria-label="Bintang ${i}">${icon('star', 26)}</button>`).join('')}</div><small>Nilai kami untuk terus memberikan yang terbaik!</small></div><button id="orderAgain" class="btn btn-primary btn-wide btn-large">Pesan Lagi</button></main>`, { tableName: o.tableName, className: 'simple-shell' });
+    $$('[data-star]').forEach(b => b.onclick = () => { alarm.unlock(); selectedRating = +b.dataset.star; $$('[data-star]').forEach((x, i) => x.classList.toggle('active', i < selectedRating)); toast('Terima kasih atas penilaiannya!'); });
+    $('#orderAgain').onclick = () => { alarm.stopAlarm(); nav(getMenuFallbackUrl()); };
   };
 
   const renderTrackingCardContent = () => {
     const waiting = o.payment?.status !== 'PAID';
-    if (o.status === 'CANCELLED') return `<section class="cancelled-card"><h2>Pesanan Dibatalkan</h2><p>Pesanan ini sudah ditutup. Silakan hubungi staff jika membutuhkan bantuan.</p></section>`;
+    if (o.status === 'CANCELLED') return `<section class="cancelled-card"><h2>Pesanan Dibatalkan</h2><p>Pesanan ini sudah ditutup${o.payment?.status === 'EXPIRED' ? ' karena batas waktu pembayaran QRIS telah berakhir' : ''}. Silakan buat pesanan baru atau hubungi staff jika membutuhkan bantuan.</p></section>`;
     if (!waiting) return `<section class="tracking-card" id="trackingCardInner">${trackingTimeline(o)}</section>`;
 
     const isQris = o.payment?.method === 'QRIS' || o.payment?.method === 'QRIS_DEMO';
@@ -2817,13 +2954,13 @@ async function trackPage(orderNumber) {
       let qrImageHtml = '';
       if (qrScanMode === 'phone_scan') {
         qrImageHtml = `
-          <img src="/qr/pay/${encodeURIComponent(o.orderNumber)}.svg?v=${Date.now()}" alt="QRIS Wisata Niaga Campus" class="qris-barcode-img">
+          <img src="/qr/pay/${encodeURIComponent(o.orderNumber)}.svg?access=${encodeURIComponent(access)}" alt="QRIS Wisata Niaga Campus" class="qris-barcode-img">
           <div class="qris-scan-caption">
             📷 <b>ARAHKAN KAMERA BAWAAN HP KE SINI</b><br>
             <span style="font-size:11px;color:#475569;font-weight:normal;">Buka kamera foto biasa (tanpa aplikasi bank), ketuk tautan yang muncul untuk membuka portal di HP.</span>
           </div>
           <div style="margin-top:8px;text-align:center;">
-            <a href="/pay/${encodeURIComponent(o.orderNumber)}" target="_blank" class="btn btn-soft btn-small" id="btnOpenPhonePayWeb" style="text-decoration:none;display:inline-flex;align-items:center;gap:6px;font-size:11.5px;padding:5px 12px;">
+            <a href="/pay/${encodeURIComponent(o.orderNumber)}?access=${encodeURIComponent(access)}" target="_blank" class="btn btn-soft btn-small" id="btnOpenPhonePayWeb" style="text-decoration:none;display:inline-flex;align-items:center;gap:6px;font-size:11.5px;padding:5px 12px;">
               🔗 Buka Portal Bayar di Tab Baru
             </a>
           </div>
@@ -2831,7 +2968,7 @@ async function trackPage(orderNumber) {
       } else if (showStandeePhoto) {
         qrImageHtml = `
           <div style="text-align:center;">
-            <img src="/assets/qris-wisata-niaga-campus.jpg?v=${Date.now()}" alt="Foto Akrilik Standee QRIS Wisata Niaga Campus" style="width:100%;max-width:280px;height:auto;border-radius:12px;border:1.5px solid #cbd5e1;box-shadow:0 4px 14px rgba(0,0,0,0.08);display:block;margin:0 auto;">
+            <img src="/assets/qris-wisata-niaga-campus.jpg" alt="Foto Akrilik Standee QRIS Wisata Niaga Campus" style="width:100%;max-width:280px;height:auto;border-radius:12px;border:1.5px solid #cbd5e1;box-shadow:0 4px 14px rgba(0,0,0,0.08);display:block;margin:0 auto;">
             <div class="qris-scan-caption" style="margin-top:10px;">
               🖼️ <b>FOTO STANDEE AKRILIK ASLI (bale by BTN)</b><br>
               <span style="font-size:11px;color:#475569;font-weight:normal;">Scan langsung barcode pada foto standee fisik kasir di atas dengan <b>DANA / M-Banking</b>.</span>
@@ -2843,7 +2980,7 @@ async function trackPage(orderNumber) {
         `;
       } else {
         qrImageHtml = `
-          <img src="/qr/merchant-qris.png?v=${Date.now()}" alt="QRIS Wisata Niaga Campus" class="qris-barcode-img">
+          <img src="/qr/merchant-qris.png" alt="QRIS Wisata Niaga Campus" class="qris-barcode-img">
           <div class="qris-scan-caption">
             🏦 <b>SCAN MENGGUNAKAN DANA / M-BANKING</b><br>
             <span style="font-size:11px;color:#475569;font-weight:normal;">Buka aplikasi <b>DANA, BCA, Mandiri, BRI, GoPay, OVO, ShopeePay, bale by BTN</b> lalu tekan tombol <b>Pindai / Scan QR</b>.</span>
@@ -2898,6 +3035,7 @@ async function trackPage(orderNumber) {
             ` : ''}
           </div>
 
+          ${isDemoMode ? `
           <div class="qris-instant-actions">
             <button type="button" class="btn btn-primary btn-wide" id="demoPay" style="background:#16a34a;border-color:#16a34a;font-weight:700;box-shadow:0 4px 12px rgba(22,163,74,0.25);">
               ⚡ Simulasikan Pembayaran Berhasil (QRIS Lunas Langsung)
@@ -2906,10 +3044,12 @@ async function trackPage(orderNumber) {
               🧪 Uji Coba Upload Struk AI Forensik Otomatis
             </button>
           </div>
+          ` : ''}
         </div>
 
         <!-- Bagian Unggah Bukti Pembayaran -->
         <div class="qris-proof-upload-panel">
+          <input type="file" id="qrisProofFileInput" accept="image/*" style="display:none;">
           ${isRejected ? `
             <div class="proof-alert-box rejected">
               <span style="font-size:24px;">⚠️</span>
@@ -2961,7 +3101,6 @@ async function trackPage(orderNumber) {
               <button type="button" class="btn btn-primary btn-wide btn-large" id="btnUploadProofAction">
                 📸 Ambil Foto / Pilih Screenshot Bukti Bayar
               </button>
-              <input type="file" id="qrisProofFileInput" accept="image/*" style="display:none;">
 
               <div class="supported-banks-strip">
                 <small>Mendukung:</small>
@@ -3112,7 +3251,8 @@ async function trackPage(orderNumber) {
     const b = $('#btnAddOrder');
     if (b) b.onclick = () => {
       alarm.unlock();
-      const tt = sessionStorage.getItem('cc_table_' + orderNumber) || getCart().tableToken || 'demo-table-01';
+      const tt = sessionStorage.getItem('cc_table_' + orderNumber) || getCart().tableToken || o.tableToken || (isDemoMode ? 'demo-table-01' : '');
+      if (!tt) return toast('Scan QR meja terlebih dahulu untuk menambah pesanan.', true);
       setAddTo({ orderNumber: o.orderNumber, accessToken: access, tableToken: tt, tableName: o.tableName, customerType: o.studentInfo ? 'STUDENT' : 'REGULAR' });
       nav(`/order/${encodeURIComponent(tt)}/menu`);
     };
@@ -3143,7 +3283,9 @@ async function trackPage(orderNumber) {
     if (fileInput) {
       fileInput.onchange = async (e) => {
         const file = e.target.files?.[0];
+        e.target.value = '';
         if (!file) return;
+        isUploadingProof = true;
         try {
           if (hud) hud.style.display = 'block';
           const compressed = await compressImage(file, 1000, 0.88);
@@ -3151,10 +3293,12 @@ async function trackPage(orderNumber) {
             method: 'POST',
             body: JSON.stringify({ accessToken: access, proofImage: compressed })
           });
+          isUploadingProof = false;
           if (hud) hud.style.display = 'none';
           toast(res.message || '✅ Bukti transfer berhasil diunggah!');
-          await refresh();
+          await refresh(true);
         } catch (err) {
+          isUploadingProof = false;
           if (hud) hud.style.display = 'none';
           toast(err.message, true);
         }
@@ -3167,7 +3311,7 @@ async function trackPage(orderNumber) {
       tab.onclick = () => {
         const mode = tab.dataset.qrMode;
         sessionStorage.setItem('cc_qris_mode_' + orderNumber, mode);
-        updateTrackView();
+        updateTrackView(true);
       };
     });
 
@@ -3176,7 +3320,7 @@ async function trackPage(orderNumber) {
       btnToggle.onclick = () => {
         const cur = sessionStorage.getItem('cc_qris_standee_' + orderNumber) === '1';
         sessionStorage.setItem('cc_qris_standee_' + orderNumber, cur ? '0' : '1');
-        updateTrackView();
+        updateTrackView(true);
       };
     }
 
@@ -3194,7 +3338,7 @@ async function trackPage(orderNumber) {
         o.payment.status = 'PAID';
         alarm.playReadyChime();
         toast('✅ Pembayaran Berhasil (LUNAS)!');
-        await refresh();
+        await refresh(true);
       } catch (e) {
         toast(e.message, true);
         pay.disabled = false;
@@ -3208,6 +3352,7 @@ async function trackPage(orderNumber) {
       btnSim.disabled = true;
       btnSim.innerHTML = '<span class="spinner"></span> Mengunggah Struk AI...';
       const hud = $('#qrisScanningHud');
+      isUploadingProof = true;
       try {
         if (hud) hud.style.display = 'block';
         const receiptDataUrl = generateMockReceiptCanvas(o);
@@ -3215,10 +3360,12 @@ async function trackPage(orderNumber) {
           method: 'POST',
           body: JSON.stringify({ accessToken: access, proofImage: receiptDataUrl })
         });
+        isUploadingProof = false;
         if (hud) hud.style.display = 'none';
         toast(res.message || '✅ Struk simulasi berhasil diunggah dan diverifikasi AI!');
-        await refresh();
+        await refresh(true);
       } catch (err) {
+        isUploadingProof = false;
         if (hud) hud.style.display = 'none';
         toast(err.message, true);
         btnSim.disabled = false;
@@ -3227,10 +3374,33 @@ async function trackPage(orderNumber) {
     };
   };
 
-  const updateTrackView = () => {
+  const computeTrackSnap = () => JSON.stringify([
+    o.status,
+    o.payment?.status,
+    o.payment?.proofUrl,
+    o.payment?.aiStatus,
+    o.payment?.rejectionReason,
+    o.total,
+    o.estimatedMinutes,
+    o.studentInfo?.verificationStatus,
+    (o.items || []).length,
+    (o.addons || []).length,
+    sessionStorage.getItem('cc_qris_mode_' + o.orderNumber) || 'emvco',
+    sessionStorage.getItem('cc_qris_standee_' + o.orderNumber) || '0'
+  ]);
+
+  const updateTrackView = (force = false) => {
     if (o.status === 'READY') return renderReadyScreen();
     if (o.status === 'COMPLETED') return renderCompletedScreen();
-    if (currentScreenMode !== 'track') return renderTrackShell();
+    if (currentScreenMode !== 'track') {
+      lastTrackSnap = computeTrackSnap();
+      return renderTrackShell();
+    }
+    if (!force && isUploadingProof) return;
+
+    const snap = computeTrackSnap();
+    if (!force && snap === lastTrackSnap) return;
+    lastTrackSnap = snap;
 
     const wrapper = $('#trackingCardWrapper'); if (wrapper) { wrapper.innerHTML = renderTrackingCardContent(); bindPayButton(); bindQrisProofEvents(); }
     const addonsWrap = $('#trackAddonsWrapper'); if (addonsWrap && Array.isArray(o.addons)) { addonsWrap.innerHTML = trackAddonsSection(o, access); bindAddOrderButton(); }
@@ -3239,16 +3409,17 @@ async function trackPage(orderNumber) {
     const grandTot = $('#trackGrandTotal'); if (grandTot) grandTot.textContent = money(o.total);
     const summarySec = $('#trackingSummarySection');
     if (summarySec) {
-      summarySec.innerHTML = `<h3>Rincian Pesanan</h3>${o.items.map(i => `<div><span>${esc(i.productName)} x${i.quantity}<small>${esc(optionSummary(i))}</small></span><b>${money(i.lineTotal)}</b></div>`).join('')}<hr><div><span>Nomor Meja</span><b>${esc(o.tableName)}</b></div><div><span>Metode Pembayaran</span><b id="paymentStatusBadge">${o.payment.method === 'QRIS_DEMO' || o.payment.method === 'QRIS' ? 'QRIS' : 'Bayar di Kasir'} ${o.payment.status === 'PAID' ? '(Lunas)' : '(Pending)'}</b></div><div class="tracking-total"><span>Total Bayar</span><strong id="trackGrandTotal">${money(o.total)}</strong></div>`;
+      summarySec.innerHTML = `<h3>Rincian Pesanan</h3>${o.items.map(i => `<div><span>${esc(i.productName)} x${i.quantity}<small>${esc([optionSummary(i), i.note ? `Catatan: ${i.note}` : ''].filter(Boolean).join(' • '))}</small></span><b>${money(i.lineTotal)}</b></div>`).join('')}<hr><div><span>Nomor Meja</span><b>${esc(o.tableName)}</b></div><div><span>Metode Pembayaran</span><b id="paymentStatusBadge">${o.payment.method === 'QRIS_DEMO' || o.payment.method === 'QRIS' ? 'QRIS' : 'Bayar di Kasir'} ${o.payment.status === 'PAID' ? '(Lunas)' : '(Pending)'}</b></div><div class="tracking-total"><span>Total Bayar</span><strong id="trackGrandTotal">${money(o.total)}</strong></div>`;
     }
   };
 
-  const refresh = async () => {
+  const refresh = async (force = false) => {
+    if (!force && isUploadingProof) return;
     try {
       const prevStatus = o ? o.status : '';
       o = await api('/orders/' + encodeURIComponent(orderNumber) + '?access=' + encodeURIComponent(access));
       if (prevStatus !== 'READY' && o.status === 'READY') triggerReadyAlarm();
-      updateTrackView();
+      updateTrackView(force);
     } catch { }
   };
 
@@ -3331,12 +3502,15 @@ async function loginPage() {
 }
 
 async function dashboardPage(user) {
+  if (user?.role === 'KITCHEN') {
+    return nav('/admin/kds');
+  }
   const renderDashboard = async () => {
     const [data, allOrders, allTables] = await Promise.all([api('/admin/dashboard'), api('/admin/orders?date=' + todayISO()), api('/admin/tables')]);
     const c = data.counts || {}; const activeOrders = allOrders.filter(o => ['NEW', 'PROCESSING', 'READY'].includes(o.status));
     const itemMap = {}; allOrders.filter(o => o.payment?.status === 'PAID').forEach(o => { o.items.forEach(i => { itemMap[i.productName] = (itemMap[i.productName] || 0) + i.quantity; }); });
     const bestSellers = Object.entries(itemMap).sort((a, b) => b[1] - a[1]).slice(0, 5); const maxQty = bestSellers.length ? Math.max(...bestSellers.map(x => x[1]), 1) : 1;
-    const activeTableNumbers = new Set(activeOrders.map(o => o.tableNumber));
+    const activeTableNumbers = new Set(activeOrders.map(o => o.tableNumber || (o.tableName || '').replace(/^Meja\s+/i, '')));
     const tableHtml = orderTable(data.recent || [], true); const queueHtml = kitchenQueueCards(activeOrders); const bestSellersHtml = bestsellersWidget(bestSellers, maxQty); const occupancyHtml = tableOccupancyWidget(allTables, activeTableNumbers);
 
     const mainPanel = $('#dashboardRecentPanel');
@@ -3445,7 +3619,8 @@ async function quickPosOrderModal(onSuccess) {
 function printShiftSummaryModal(dashData, allOrders) {
   const today = new Date().toLocaleDateString('id-ID', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
   const paidOrders = allOrders.filter(o => o.payment.status === 'PAID');
-  const qrisTotal = paidOrders.filter(o => o.payment.method === 'QRIS_DEMO').reduce((s, o) => s + o.total, 0); const cashTotal = paidOrders.filter(o => o.payment.method === 'CASH').reduce((s, o) => s + o.total, 0);
+  const isQrisPay = m => m === 'QRIS' || m === 'QRIS_DEMO';
+  const qrisTotal = paidOrders.filter(o => isQrisPay(o.payment?.method)).reduce((s, o) => s + o.total, 0); const cashTotal = paidOrders.filter(o => o.payment?.method === 'CASH').reduce((s, o) => s + o.total, 0);
   const studentCount = paidOrders.filter(o => o.customerType === 'STUDENT').length; const regularCount = paidOrders.filter(o => o.customerType !== 'STUDENT').length;
 
   const d = modal(`<div class="print-receipt-container"><div class="receipt-paper"><div class="receipt-header"><h2 style="font-size:18px;margin:0 0 4px 0;">CAFE CAMPUS</h2><p style="font-size:12px;margin:0;color:#666;">REKAPITULASI PENJUALAN SHIFT KASIR</p><p style="font-size:11px;margin:2px 0 0 0;color:#888;">${today}</p><hr style="border:none;border-top:1px dashed #bbb;margin:12px 0;"></div><div class="receipt-body"><div style="display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:6px;"><span>Total Pesanan Masuk:</span><b>${allOrders.length} Pesanan</b></div><div style="display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:6px;"><span>Pesanan Lunas (PAID):</span><b>${paidOrders.length} Pesanan</b></div><div style="display:flex;justify-content:space-between;font-size:11.5px;margin-bottom:6px;color:#2c8b5b;"><span>• Transaksi Pelajar / Mahasiswa:</span><b>${studentCount} Pesanan</b></div><div style="display:flex;justify-content:space-between;font-size:11.5px;margin-bottom:6px;color:#6b4c38;"><span>• Transaksi Pelanggan Umum:</span><b>${regularCount} Pesanan</b></div><hr style="border:none;border-top:1px dashed #bbb;margin:10px 0;"><div style="display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:6px;"><span>Penerimaan Tunai (Cash):</span><b>${money(cashTotal)}</b></div><div style="display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:6px;"><span>Penerimaan QRIS:</span><b>${money(qrisTotal)}</b></div><hr style="border:none;border-top:1px dashed #bbb;margin:10px 0;"><div style="display:flex;justify-content:space-between;font-size:15px;font-weight:bold;margin:8px 0;"><span>TOTAL PENDAPATAN:</span><strong style="color:var(--orange-dark);">${money(dashData.revenue || 0)}</strong></div><hr style="border:none;border-top:1px dashed #bbb;margin:12px 0;"><p style="text-align:center;font-size:11px;color:#888;margin:0;">Dicetak oleh Admin Campus • Sistem POS Cafe Campus</p></div></div></div><div class="modal-actions"><button class="btn btn-primary" id="btnDoPrintShift">🖨️ Cetak Rekap (Print)</button><button class="btn btn-dark" id="btnCloseShiftPrint">Tutup</button></div>`, 'dialog-card');
@@ -3739,10 +3914,22 @@ async function showOrderReceiptDialog(orderNumber, onDone, autoAdvance = false) 
     } catch(e) {}
   };
 
+  // Buka jendela cetak secara sinkron di event klik agar tidak diblokir Chrome setelah await API
+  const openSyncPrintWin = (wPx = 500, hPx = 720) => {
+    const win = window.open('', '_blank', `width=${wPx},height=${hPx},scrollbars=yes`);
+    if (win) {
+      win.document.open();
+      win.document.write('<!DOCTYPE html><html><body style="font-family:sans-serif;padding:24px;text-align:center;color:#334155;"><p>Menyiapkan pratinjau cetak struk...</p></body></html>');
+      win.document.close();
+    }
+    return win;
+  };
+
   // Cetak Tab Aktif
   $('#btnExecutePrint', d).onclick = async () => {
+    const w = openSyncPrintWin(460, 680);
     await markPrinted(selectedStation);
-    printKitchenReceipt(r, selectedStation, paperWidth);
+    printKitchenReceipt(r, selectedStation, paperWidth, w);
     toast('Mencetak struk ' + (selectedStation === 'CUSTOMER' ? 'pelanggan' : (selectedStation === 'DRINK' ? 'dapur minuman' : 'dapur makanan')));
     if (autoAdvance && r.status === 'NEW') {
       try {
@@ -3763,8 +3950,9 @@ async function showOrderReceiptDialog(orderNumber, onDone, autoAdvance = false) 
   const qDrink = $('#btnQuickPrintDrink', d);
   if (qDrink && hasDrink) {
     qDrink.onclick = async () => {
+      const w = openSyncPrintWin(460, 680);
       await markPrinted('DRINK');
-      printKitchenReceipt(r, 'DRINK', paperWidth);
+      printKitchenReceipt(r, 'DRINK', paperWidth, w);
       toast(`Mencetak tiket barista ke ${printerCfg.printer1Name}...`);
     };
   }
@@ -3773,42 +3961,39 @@ async function showOrderReceiptDialog(orderNumber, onDone, autoAdvance = false) 
   const qFood = $('#btnQuickPrintFood', d);
   if (qFood && hasFood) {
     qFood.onclick = async () => {
+      const w = openSyncPrintWin(460, 680);
       await markPrinted('FOOD');
-      printKitchenReceipt(r, 'FOOD', paperWidth);
+      printKitchenReceipt(r, 'FOOD', paperWidth, w);
       toast(`Mencetak tiket dapur makanan ke ${printerCfg.printer2Name}...`);
     };
   }
 
-  // Split Cetak 2 Dapur (P1 + P2)
+  // Split Cetak 2 Dapur (P1 + P2 dalam 1 jendela aman dari blokir pop-up)
   $('#btnSplitKitchenPrint', d).onclick = async () => {
-    if (!hasDrink && !hasFood) {
+    const stations = [];
+    if (hasDrink) stations.push('DRINK');
+    if (hasFood) stations.push('FOOD');
+    if (!stations.length) {
       toast('Tidak ada item minuman atau makanan pada pesanan ini.', true);
       return;
     }
+    const w = openSyncPrintWin(520, 740);
     await markPrinted('KITCHEN_SPLIT');
-    if (hasDrink && hasFood) {
-      toast(`[1/2] Mengirim tiket barista ke ${printerCfg.printer1Name}...`);
-      printKitchenReceipt(r, 'DRINK', paperWidth);
-      setTimeout(() => {
-        toast(`[2/2] Mengirim tiket dapur ke ${printerCfg.printer2Name}...`);
-        printKitchenReceipt(r, 'FOOD', paperWidth);
-      }, 750);
-    } else if (hasDrink) {
-      toast(`Mengirim tiket barista ke ${printerCfg.printer1Name}...`);
-      printKitchenReceipt(r, 'DRINK', paperWidth);
-    } else {
-      toast(`Mengirim tiket dapur ke ${printerCfg.printer2Name}...`);
-      printKitchenReceipt(r, 'FOOD', paperWidth);
-    }
+    printMultiStationReceipts(r, stations, paperWidth, w);
+    toast(stations.length === 2
+      ? `Tiket ${printerCfg.printer1Name} & ${printerCfg.printer2Name} siap dicetak!`
+      : `Tiket ${stations[0] === 'DRINK' ? printerCfg.printer1Name : printerCfg.printer2Name} siap dicetak!`);
   };
 
   // Cetak Semua (Kasir + 2 Dapur)
   $('#btnPrintAllStation', d).onclick = async () => {
+    const stations = ['CUSTOMER'];
+    if (r.drinkItems?.length) stations.push('DRINK');
+    if (r.foodItems?.length) stations.push('FOOD');
+    const w = openSyncPrintWin(520, 740);
     await markPrinted('ALL');
-    printKitchenReceipt(r, 'CUSTOMER', paperWidth);
-    if (r.drinkItems?.length) setTimeout(() => printKitchenReceipt(r, 'DRINK', paperWidth), 700);
-    if (r.foodItems?.length) setTimeout(() => printKitchenReceipt(r, 'FOOD', paperWidth), 1400);
-    toast('Mencetak struk kasir & tiket seluruh dapur...');
+    printMultiStationReceipts(r, stations, paperWidth, w);
+    toast('Struk kasir & tiket semua dapur siap dicetak!');
     if (autoAdvance && r.status === 'NEW') {
       try {
         await api('/admin/orders/' + encodeURIComponent(r.orderNumber) + '/status', {
@@ -3830,8 +4015,9 @@ async function showOrderReceiptDialog(orderNumber, onDone, autoAdvance = false) 
       advanceBtn.disabled = true;
       try {
         if (!printed) {
+          const w = openSyncPrintWin(460, 680);
           await markPrinted('CUSTOMER');
-          printKitchenReceipt(r, 'CUSTOMER', paperWidth);
+          printKitchenReceipt(r, 'CUSTOMER', paperWidth, w);
         }
         await api('/admin/orders/' + encodeURIComponent(r.orderNumber) + '/status', {
           method: 'PATCH',
@@ -3875,7 +4061,7 @@ function bindOrderTableActions(onUpdate) {
 async function blacklistModal() {
   let list = [];
   try { list = await api('/admin/fraud/blacklist'); } catch (e) { return toast(e.message, true); }
-  const d = modal(`<div class="dialog wide-dialog"><h3>🚫 Daftar Blacklist Pelajar</h3><p class="muted">Identitas di daftar ini tidak bisa memesan dengan harga pelajar. Cabut jika salah masuk.</p>${list.length ? `<div class="blacklist-list">${list.map(b => `<div class="blacklist-row"><div><b>${esc(b.student_name || '-')}</b><small>NIM: ${esc(b.student_id_num || '-')} • ${esc(b.email || '-')}</small><small>Alasan: ${esc(b.reason || '-')}</small></div><button class="btn btn-small btn-danger-soft" data-unblock="${esc(b.id)}">Cabut</button></div>`).join('')}</div>` : '<p class="muted">Daftar blacklist masih kosong.</p>'}<div class="dialog-actions"><button class="btn btn-soft" id="closeBl">Tutup</button></div></div>`);
+  const d = modal(`<div class="dialog wide-dialog"><h3>🚫 Daftar Blacklist Pelajar</h3><p class="muted">Identitas di daftar ini tidak bisa memesan dengan harga pelajar. Cabut jika salah masuk.</p>${list.length ? `<div class="blacklist-list">${list.map(b => `<div class="blacklist-row"><div><b>${esc(b.studentName || b.student_name || '-')}</b><small>NIM: ${esc(b.studentId || b.student_id_num || '-')} • ${esc(b.email || '-')}</small><small>Alasan: ${esc(b.reason || '-')}</small></div><button class="btn btn-small btn-danger-soft" data-unblock="${esc(b.id)}">Cabut</button></div>`).join('')}</div>` : '<p class="muted">Daftar blacklist masih kosong.</p>'}<div class="dialog-actions"><button class="btn btn-soft" id="closeBl">Tutup</button></div></div>`);
   $('#closeBl', d).onclick = () => d.remove();
   $$('[data-unblock]', d).forEach(btn => btn.onclick = async () => {
     if (!(await confirmDialog({ title: 'Cabut dari Blacklist?', message: 'Identitas ini akan bisa memesan dengan harga pelajar lagi.', ok: 'Cabut' }))) return;
@@ -3950,10 +4136,19 @@ async function openQrisAuditModal(orderNumber, onDone) {
   const aiData = o.payment?.aiAnalysis || {};
   const isPaid = o.payment?.status === 'PAID';
   const uniqueCode = o.payment?.uniqueCode || 0;
-  const rrn = o.payment?.receiptRrn || aiData.rrn || '-';
+  const isAiOffline = aiData.isAiAvailable === false;
+  const rrn = o.payment?.receiptRrn || aiData.referenceNumber || aiData.rrn || '-';
+  const merchMatch = aiData.merchantMatched ?? aiData.merchantMatch;
+  const merchName = aiData.extractedMerchant || aiData.merchantDetected;
+  const amtMatch = aiData.amountMatched ?? aiData.amountMatch;
+  const amtVal = aiData.extractedAmount ?? aiData.amountDetected;
+  const bankOrigin = aiData.bankOrWallet || aiData.issuerBank;
+  const txTime = aiData.transactionDate || aiData.transactionTime;
+  const tampered = Boolean(aiData.isTampered ?? aiData.tamperingSigns);
+  const aiNoteText = aiData.reason || aiData.notes || '';
 
-  const isVerifiedAi = aiStatus === 'VERIFIED';
-  const isSuspiciousAi = aiStatus === 'SUSPICIOUS';
+  const isVerifiedAi = aiStatus === 'VERIFIED' && !isAiOffline;
+  const isSuspiciousAi = aiStatus === 'SUSPICIOUS' || isAiOffline;
 
   const m = modal(`
     <div class="modal-heading">
@@ -3963,7 +4158,7 @@ async function openQrisAuditModal(orderNumber, onDone) {
       </div>
       <div style="display:flex;align-items:center;gap:8px;">
         <span class="badge-qris-audit-status ${isVerifiedAi ? 'verified' : (isSuspiciousAi ? 'suspicious' : 'pending')}">
-          ${isVerifiedAi ? '🤖 AI: Sah & Terverifikasi ✅' : (isSuspiciousAi ? '⚠️ AI: Perlu Perhatian Kasir' : '⏳ Belum Dianalisis AI')}
+          ${isVerifiedAi ? '🤖 AI: Sah & Terverifikasi ✅' : (isAiOffline ? '⚠️ AI Offline: Cek Mutasi Manual' : (isSuspiciousAi ? '⚠️ AI: Perlu Perhatian Kasir' : '⏳ Belum Dianalisis AI'))}
         </span>
         <span class="pay-status-pill ${isPaid ? 'paid' : 'pending'}">
           <i class="pay-dot"></i>${isPaid ? 'Lunas' : 'Belum Lunas'}
@@ -4002,50 +4197,50 @@ async function openQrisAuditModal(orderNumber, onDone) {
           <div class="audit-forensic-checks">
             <div class="audit-check-row">
               <span class="check-label">1. Nama Merchant Tujuan:</span>
-              <span class="check-val ${aiData.merchantMatch ? 'ok' : 'warn'}">
-                ${aiData.merchantMatch ? '✅ Cocok (' + esc(aiData.merchantDetected || 'WISATA NIAGA CAMPUS') + ')' : '⚠️ ' + esc(aiData.merchantDetected || 'Tidak Terdeteksi')}
+              <span class="check-val ${isAiOffline ? 'wait' : (merchMatch ? 'ok' : 'warn')}">
+                ${isAiOffline ? '⚠️ Verifikasi Manual Diperlukan' : (merchMatch ? '✅ Cocok (' + esc(merchName || 'WISATA NIAGA CAMPUS') + ')' : '⚠️ ' + esc(merchName || 'Tidak Terdeteksi'))}
               </span>
             </div>
 
             <div class="audit-check-row">
               <span class="check-label">2. Nominal Transfer:</span>
-              <span class="check-val ${aiData.amountMatch ? 'ok' : 'warn'}">
-                ${aiData.amountMatch ? '✅ Persis Sesuai (' + money(aiData.amountDetected || o.total) + ')' : '⚠️ Beda (' + (aiData.amountDetected ? money(aiData.amountDetected) : 'Tidak Terbaca') + ' vs ' + money(o.total) + ')'}
+              <span class="check-val ${isAiOffline ? 'wait' : (amtMatch ? 'ok' : 'warn')}">
+                ${isAiOffline ? '⚠️ Cek Mutasi (Rp ' + o.total.toLocaleString('id-ID') + ')' : (amtMatch ? '✅ Persis Sesuai (' + money(amtVal || o.total) + ')' : '⚠️ Beda (' + (amtVal ? money(amtVal) : 'Tidak Terbaca') + ' vs ' + money(o.total) + ')')}
               </span>
             </div>
 
             <div class="audit-check-row">
               <span class="check-label">3. Nomor Referensi (RRN):</span>
               <span class="check-val ${rrn !== '-' ? 'ok' : 'wait'}">
-                <b>${esc(rrn)}</b> ${aiData.rrn ? '✅ Terindeks Anti-Replay' : ''}
+                <b>${esc(rrn)}</b> ${rrn !== '-' ? '✅ Terindeks Anti-Replay' : ''}
               </span>
             </div>
 
             <div class="audit-check-row">
               <span class="check-label">4. Bank / E-Wallet Asal:</span>
               <span class="check-val">
-                <b>${esc(aiData.issuerBank || 'Bale BTN / QRIS Nasional')}</b>
+                <b>${esc(bankOrigin || 'Periksa Struk / Mutasi BTN')}</b>
               </span>
             </div>
 
             <div class="audit-check-row">
               <span class="check-label">5. Waktu &amp; Tanggal Transaksi:</span>
-              <span class="check-val ${aiData.freshnessOk ? 'ok' : 'wait'}">
-                ${aiData.transactionTime || 'Hari ini'} ${aiData.freshnessOk ? '✅ Fresh (< 2 Jam)' : '⚠️ Cek Jam'}
+              <span class="check-val ${txTime ? 'ok' : 'wait'}">
+                ${esc(txTime || 'Periksa Jam pada Struk')} ${txTime ? '✅ Terbaca' : '⚠️ Cek Manual'}
               </span>
             </div>
 
             <div class="audit-check-row">
               <span class="check-label">6. Deteksi Manipulasi / Editan:</span>
-              <span class="check-val ${!aiData.tamperingSigns ? 'ok' : 'warn'}">
-                ${!aiData.tamperingSigns ? '🟢 Bersih (Tidak ada artefak font/edan)' : '🔴 Terindikasi Diedit / Font Tidak Seragam'}
+              <span class="check-val ${isAiOffline ? 'wait' : (!tampered ? 'ok' : 'warn')}">
+                ${isAiOffline ? '⚠️ AI Tidak Aktif — Periksa Mutasi Masuk' : (!tampered ? '🟢 Bersih (Tidak ada artefak editan)' : '🔴 Terindikasi Diedit / Font Tidak Seragam')}
               </span>
             </div>
           </div>
 
-          ${aiData.notes ? `
+          ${aiNoteText ? `
             <div class="audit-notes-box">
-              <small><b>Catatan Analisis AI:</b> ${esc(aiData.notes)}</small>
+              <small><b>Catatan Analisis AI:</b> ${esc(aiNoteText)}</small>
             </div>
           ` : ''}
         </div>
@@ -4093,7 +4288,7 @@ async function openQrisAuditModal(orderNumber, onDone) {
           body: JSON.stringify({ note: 'Diverifikasi kasir via Audit Forensik QRIS' })
         });
         toast('✅ Pembayaran QRIS berhasil dikonfirmasi LUNAS!');
-        alarm.playPaymentDing();
+        alarm.playAdminChime();
         m.remove();
         onDone && onDone();
       } catch (err) {
@@ -4164,7 +4359,7 @@ async function orderDetailModal(orderNumber, onUpdate) {
   if (!o) return toast('Pesanan tidak ditemukan.', true);
   const isStud = o.customerType === 'STUDENT'; const vStatus = o.studentInfo?.verificationStatus;
   const isBirthday = Boolean(o.studentInfo?.isBirthdayToday);
-  const isBdayClaimed = Boolean(o.studentInfo?.birthdayRewardGiven);
+  const isBdayClaimed = Boolean(o.studentInfo?.isBirthdayRewardClaimed ?? o.studentInfo?.birthdayRewardGiven);
   const isPrinted = Boolean(o.receiptPrinted || o.receipt_printed);
 
   const d = modal(`<div class="modal-heading"><div><span>DETAIL PESANAN</span><h2>#${esc(o.orderNumber)} (${esc(o.tableName)}) ${o.queueNumber ? `<span class="queue-inline-tag">Antrean #${esc(o.queueNumber)}</span>` : ''}</h2></div><div style="display:flex;align-items:center;gap:8px;">
@@ -4187,16 +4382,25 @@ async function orderDetailModal(orderNumber, onUpdate) {
       ${!isBdayClaimed ? `<button type="button" class="btn btn-green btn-small" id="btnClaimBirthdayReward">🎁 Berikan Kado Ultah</button>` : `<span class="badge-bday-done">✅ Kado Ultah Diberikan</span>`}
     </div>` : ''}
     <div class="order-detail-grid"><div><div class="detail-meta"><div><span>WAKTU PESAN</span><b>${formatTime(o.createdAt)}</b></div><div><span>TIPE CUSTOMER</span><b>${isStud ? '🎓 Pelajar / Mahasiswa' : '☕ Pelanggan Umum'}</b></div><div><span>METODE</span><b>${(o.payment.method === 'QRIS' || o.payment.method === 'QRIS_DEMO') ? 'QRIS (Wisata Niaga Campus)' : 'Tunai di Kasir'}</b></div><div><span>STATUS BAYAR</span><b>${o.payment.status === 'PAID' ? 'Lunas' : 'Belum Bayar'}</b></div></div>${(o.payment?.method === 'QRIS' || o.payment?.method === 'QRIS_DEMO') ? `<div class="qris-detail-admin-card" style="margin-bottom:14px;padding:12px 16px;background:#f0fdf4;border:1px solid #bbf7d0;border-radius:12px;"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;"><h4 style="margin:0;color:#166534;font-size:13px;display:flex;align-items:center;gap:6px;"><span>📱 Pembayaran QRIS Wisata Niaga Campus</span></h4><div style="display:flex;align-items:center;gap:6px;"><span class="pay-status-pill ${o.payment.status === 'PAID' ? 'paid' : 'pending'}"><i class="pay-dot"></i>${o.payment.status === 'PAID' ? 'Lunas' : 'Belum Bayar'}</span>${o.payment.proofUrl ? `<span class="badge-qris-audit-status ${o.payment.aiStatus === 'VERIFIED' ? 'verified' : (o.payment.aiStatus === 'SUSPICIOUS' ? 'suspicious' : 'pending')}">${o.payment.aiStatus === 'VERIFIED' ? 'AI: Sah ✅' : (o.payment.aiStatus === 'SUSPICIOUS' ? 'AI: Cek ⚠️' : 'AI: Pending')}</span>` : '<span class="badge-waiting-proof">Belum Upload Bukti</span>'}</div></div><div style="display:flex;gap:12px;align-items:center;">${o.payment.proofUrl ? `<a href="${esc(o.payment.proofUrl)}" target="_blank" style="width:52px;height:52px;border-radius:8px;overflow:hidden;border:1px solid #cbd5e1;display:block;flex-shrink:0;"><img src="${esc(o.payment.proofUrl)}" style="width:100%;height:100%;object-fit:cover;" alt="Bukti Transfer"></a>` : ''}<div style="flex:1;font-size:12px;color:#334155;"><div><span>Nomor RRN:</span> <b>${esc(o.payment.receiptRrn || '-')}</b></div><div><span>Kode Unik:</span> <b>+${o.payment.uniqueCode || 0} (Rp ${o.total.toLocaleString('id-ID')})</b></div>${o.payment.verifiedBy ? `<div><span>Dikonfirmasi Oleh:</span> <b>${esc(o.payment.verifiedBy)}</b> (${formatTime(o.payment.verifiedAt)})</div>` : ''}${o.payment.rejectionReason ? `<div style="color:#b91c1c;"><span>Alasan Tolak:</span> <b>${esc(o.payment.rejectionReason)}</b></div>` : ''}</div>${o.payment.proofUrl ? `<button type="button" class="btn btn-primary btn-small" id="btnOpenQrisAuditFromDetail">🧾 Audit Forensik QRIS</button>` : ''}</div></div>` : ''}${o.studentInfo ? `<div class="student-form-card" style="margin-bottom:14px;padding:12px 16px;"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;"><h4 style="margin:0;color:#1b633a;font-size:13px;display:flex;align-items:center;gap:5px;">🎓 Verifikasi Pelajar & Anti-Fraud</h4><div style="display:flex;align-items:center;gap:6px;"><span class="badge-fraud-score ${o.studentInfo.fraudRisk === 'HIGH' ? 'high' : (o.studentInfo.fraudRisk === 'MEDIUM' ? 'medium' : 'low')}">${o.studentInfo.fraudRisk === 'HIGH' ? '🔴 Risiko Tinggi' : (o.studentInfo.fraudRisk === 'MEDIUM' ? '🟡 Risiko Sedang' : '🟢 Aman')} • ${o.studentInfo.fraudScore || 0}%</span>${vStatus === 'AUTOMATICALLY_VERIFIED' ? '<span class="badge-verify-approved">🤖 AI Sah</span>' : (vStatus === 'VERIFIED' ? '<span class="badge-verify-approved">✅ Sah</span>' : (vStatus === 'REJECTED' ? '<span class="badge-verify-rejected">⚠️ Ditolak</span>' : '<span class="badge-verify-pending">⏳ Cek KTM</span>'))}${o.totalSavings ? `<span class="badge-role-student">Hemat ${money(o.totalSavings)}</span>` : ''}</div></div><div class="detail-student-preview-strip" style="display:flex;gap:10px;margin-bottom:10px;background:#f8fafc;padding:8px 12px;border-radius:10px;border:1px solid #e2e8f0;align-items:center;"><div style="display:flex;align-items:center;gap:8px;flex:1;"><img src="${esc(o.studentInfo?.studentPhoto || '/assets/hero-desktop.jpg')}" style="width:48px;height:36px;object-fit:cover;border-radius:6px;border:1.5px solid #0284c7;" alt="KTM" onerror="this.onerror=null;this.src='/assets/hero-desktop.jpg'"><div><small style="color:#64748b;display:block;font-size:10px;font-weight:700;">1. KARTU MAHASISWA</small><b style="font-size:11px;color:#0f172a;">${esc(o.studentInfo?.campus || 'KTM Valid')}</b></div></div><div style="width:1px;height:30px;background:#cbd5e1;"></div><div style="display:flex;align-items:center;gap:8px;flex:1;"><img src="${esc(o.studentInfo?.facePhoto || '/assets/hero-desktop.jpg')}" style="width:36px;height:36px;object-fit:cover;border-radius:50%;border:1.5px solid #16a34a;" alt="Face" onerror="this.onerror=null;this.src='/assets/hero-desktop.jpg'"><div><small style="color:#64748b;display:block;font-size:10px;font-weight:700;">2. WAJAH REAL-TIME</small><b style="font-size:11px;color:${o.studentInfo?.facePhoto ? '#15803d' : '#b45309'};">${o.studentInfo?.facePhoto ? '🟢 Live Selfie Valid' : '⚠️ Belum Ada'}</b></div></div></div><div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;font-size:12px;margin-bottom:10px;"><div><span style="color:#666;">Nama Mahasiswa:</span> <b style="display:block;">${esc(o.studentInfo?.studentName || '-')}</b></div><div><span style="color:#666;">Asal Kampus / Sekolah:</span> <b style="display:block;">${esc(o.studentInfo?.campus || '-')}</b></div><div><span style="color:#666;">Fakultas / Prodi:</span> <b style="display:block;">${esc(o.studentInfo?.facultyName || o.studentInfo?.facultyCode || '-')} • ${esc(o.studentInfo?.studyProgram || '-')}</b></div><div><span style="color:#666;">NIM / NIS:</span> <b style="display:inline-block;">${esc(o.studentInfo?.studentId || '-')}</b></div><div><span style="color:#666;">Email Institusi:</span> <b style="display:inline-block;">${esc(o.studentInfo?.email || '-')}</b></div>${o.studentInfo?.rejectionReason ? `<div style="grid-column:1/-1;"><span style="color:#e03131;">Alasan Tolak:</span> <b style="color:#c92a2a;display:inline-block;">${esc(o.studentInfo.rejectionReason)}</b></div>` : ''}</div><div style="display:flex;gap:8px;"><button type="button" class="btn btn-soft btn-small" id="btnInspectDetailPhoto" style="flex:1;">🔍 Periksa Foto KTM & Wajah Real-Time</button><button type="button" class="btn btn-soft btn-small" id="btnAdminViewKtm" style="flex:1;">🪪 Buka KTM Digital</button></div></div>` : ''}<div class="admin-items-box">${o.items.map(i => `<div class="admin-order-item"><img src="${esc(i.imageUrl || '/assets/iced-latte.jpg')}" alt=""><div><b>${i.quantity}x ${esc(i.productName)}</b><span>${esc(optionSummary(i))}</span>${i.note ? `<small>Catatan: ${esc(i.note)}</small>` : ''}${i.savings ? `<small style="color:#2c8b5b;display:block;font-weight:700;">Hemat Kampus: ${money(i.savings)}</small>` : ''}</div><strong>${money(i.lineTotal)}</strong></div>`).join('')}</div><div class="detail-bill"><div><span>Subtotal</span><b>${money(o.subtotal)}</b></div>${o.totalSavings ? `<div style="color:#2c8b5b;"><span>Total Subsidi Pelajar</span><b>- ${money(o.totalSavings)}</b></div>` : ''}${o.serviceFee ? `<div><span>Biaya Layanan</span><b>${money(o.serviceFee)}</b></div>` : ''}${o.tax ? `<div><span>Pajak</span><b>${money(o.tax)}</b></div>` : ''}<div><span>Total</span><strong>${money(o.total)}</strong></div></div></div><div class="detail-side"><h3>Riwayat Status</h3><div class="history-list">${o.history.map(h => `<div><i></i><div><b>${esc(h.label || h.status)}</b><small>${formatTime(h.at)}</small></div></div>`).join('')}</div></div></div><div class="modal-actions">${o.payment.status === 'PENDING' ? ((o.payment.method === 'QRIS' || o.payment.method === 'QRIS_DEMO') && o.payment.proofUrl ? `<button class="btn btn-primary" id="btnAuditFromDetailActions">🧾 Cek Bukti & Konfirmasi Lunas</button>` : `<button class="btn btn-green" id="confirmCash">Konfirmasi Kasir (Lunas)</button>`) : ''}${o.status === 'NEW' && o.payment.status === 'PAID' ? (!isPrinted ? `<button class="btn btn-primary btn-highlight-print" id="btnPrintAndProcess">🖨️ Cetak Struk (Wajib) & Mulai Racik</button><button class="btn btn-blue" id="toProcess" data-need-receipt="true" title="Wajib cetak struk terlebih dahulu">Mulai Proses Barista 🔒</button>` : `<button class="btn btn-blue" id="toProcess">Mulai Proses Barista</button>`) : ''}${o.status === 'PROCESSING' ? `<button class="btn btn-primary" id="toReady">🔔 Pesanan Siap Diambil</button>` : ''}${o.status === 'READY' ? `<button class="btn btn-dark" id="toComplete">Pesanan Selesai (Diambil)</button>` : ''}${o.status === 'NEW' && o.payment.status === 'PENDING' ? `<button class="btn btn-danger" id="toCancel">Batalkan Pesanan</button>` : ''}${o.payment.status === 'PAID' && o.status !== 'CANCELLED' ? `<button class="btn btn-danger-soft" id="btnVoidOrder">⛔ Void / Refund (Pulihkan Stok)</button>` : ''}</div>`, 'wide-modal');
-  // Print buttons — fetch receipt data sekali, lalu cetak sesuai tipe
+  // Print buttons — buka jendela sinkron di click handler lalu muat data struk
   const fetchAndPrint = async (type) => {
+    const w = window.open('', '_blank', 'width=460,height=680,scrollbars=yes');
+    if (w) {
+      w.document.open();
+      w.document.write('<!DOCTYPE html><html><body style="font-family:sans-serif;padding:24px;text-align:center;color:#334155;"><p>Menyiapkan struk...</p></body></html>');
+      w.document.close();
+    }
     try {
       const receipt = await api('/admin/orders/' + encodeURIComponent(o.orderNumber) + '/receipt');
       await api('/admin/orders/' + encodeURIComponent(o.orderNumber) + '/print', { method: 'POST', body: JSON.stringify({ type }) }).catch(() => {});
       o.receiptPrinted = true;
       const bc = $('#detailReceiptBadgeContainer', d);
       if (bc) bc.innerHTML = '<span class="badge-receipt-done">✓ Struk Dicetak</span>';
-      printKitchenReceipt(receipt, type);
-    } catch(e) { toast('Gagal memuat data struk: ' + e.message, true); }
+      printKitchenReceipt(receipt, type, null, w);
+    } catch(e) {
+      if (w && !w.closed) w.close();
+      toast('Gagal memuat data struk: ' + e.message, true);
+    }
   };
   $('#btnPrintCustomer', d).onclick = () => fetchAndPrint('CUSTOMER');
   $('#btnPrintDrink', d).onclick   = () => fetchAndPrint('DRINK');
@@ -4292,29 +4496,16 @@ async function orderDetailModal(orderNumber, onUpdate) {
 //   'DRINK'    → tiket dapur minuman (Printer 1)
 //   'FOOD'     → tiket dapur makanan (Printer 2)
 // ==========================================
-function printKitchenReceipt(r, type, paperWidthOverride) {
+function getReceiptStationMeta(r, type, cfg) {
   const isCustomer = type === 'CUSTOMER';
   const isDrink    = type === 'DRINK';
   const isFood     = type === 'FOOD';
-
-  // Pilih items sesuai tipe
   const items = isCustomer ? r.items : (isDrink ? r.drinkItems : r.foodItems);
-  if (!isCustomer && (!items || items.length === 0)) {
-    toast(`Tidak ada item ${isDrink ? 'minuman' : 'makanan'} di pesanan ini.`, true);
-    return;
-  }
-
-  const cfg = getPrinterConfig();
-  const paperWidth = paperWidthOverride || cfg.paperWidth || '80mm';
-  const is58 = paperWidth === '58mm';
-  const bodyWidth = is58 ? '58mm' : '80mm';
-  const baseFontSize = is58 ? '10.5px' : '12px';
 
   let targetPrinter = cfg.printer1Name || 'Printer 1 (Barista & Kasir)';
   let stationIcon = '🧾';
   let stationName = 'STRUK PELANGGAN';
   let titlePrefix = '[PRINTER 1 - KASIR]';
-
   if (isDrink) {
     targetPrinter = cfg.printer1Name || 'Printer 1 (Barista & Kasir)';
     stationIcon = '☕';
@@ -4326,13 +4517,17 @@ function printKitchenReceipt(r, type, paperWidthOverride) {
     stationName = 'DAPUR MAKANAN (KITCHEN)';
     titlePrefix = '[PRINTER 2 - DAPUR]';
   }
+  return { isCustomer, isDrink, isFood, items: items || [], targetPrinter, stationIcon, stationName, titlePrefix };
+}
 
-  const now = new Date();
-  const printTime = now.toLocaleString('id-ID', { day:'2-digit', month:'short', year:'numeric', hour:'2-digit', minute:'2-digit' });
+function buildReceiptTicketHtml(r, type, cfg, printTime) {
+  const { isCustomer, isDrink, items, targetPrinter } = getReceiptStationMeta(r, type, cfg);
+  if (!isCustomer && !items.length) return '';
+
   const methodLabel = (r.paymentMethod === 'QRIS' || r.paymentMethod === 'QRIS_DEMO') ? 'QRIS' : 'Tunai';
   const paidLabel = r.paymentStatus === 'PAID' ? 'LUNAS' : 'BELUM BAYAR';
 
-  const itemRows = (items || []).map(i => {
+  const itemRows = items.map(i => {
     const opts = Object.entries(i.options || {}).filter(([,v]) => v).map(([k,v]) => `${k}: ${v}`).join(', ');
     return `<tr>
       <td class="qty">${i.quantity}x</td>
@@ -4341,7 +4536,6 @@ function printKitchenReceipt(r, type, paperWidthOverride) {
     </tr>`;
   }).join('');
 
-  // Header berbeda per tipe struk
   let header = '';
   if (isCustomer) {
     header = `
@@ -4353,157 +4547,104 @@ function printKitchenReceipt(r, type, paperWidthOverride) {
       <div style="font-size:9.5px;color:#555;text-align:center;">Target: ${esc(targetPrinter)}</div>`;
   } else if (isDrink) {
     header = `<div class="kitchen-header drink-header">☕ DAPUR MINUMAN</div>
-      <div style="font-size:10px;font-weight:bold;color:#1a6fb5;text-align:center;margin-bottom:4px;">🎯 PRINTER: ${esc(targetPrinter)}</div>`;
+      <div style="font-size:10px;font-weight:bold;color:#1a6fb5;text-align:center;margin-bottom:4px;">🎯 PRINTER 1: ${esc(targetPrinter)}</div>`;
   } else {
     header = `<div class="kitchen-header food-header">🍽️ DAPUR MAKANAN</div>
-      <div style="font-size:10px;font-weight:bold;color:#c0522a;text-align:center;margin-bottom:4px;">🎯 PRINTER: ${esc(targetPrinter)}</div>`;
+      <div style="font-size:10px;font-weight:bold;color:#c0522a;text-align:center;margin-bottom:4px;">🎯 PRINTER 2: ${esc(targetPrinter)}</div>`;
   }
+
+  return `<div class="receipt-container" data-station-ticket="${type}">
+    ${header}
+    <div class="order-info">
+      <table>${!isCustomer ? `<tr><td>No. Pesanan</td><td class="kitchen-order-num">#${esc(r.orderNumber.replace('CC-',''))}</td></tr>` : `<tr><td>No. Pesanan</td><td>#${esc(r.orderNumber)}</td></tr>`}
+        ${r.queueNumber ? `<tr><td>No. Antrean</td><td style="font-size:14px;font-weight:bold;color:#b45309;">${esc(r.queueNumber)}</td></tr>` : ''}
+        <tr><td>Meja</td><td>${isCustomer ? esc(r.tableName) : `<div class="kitchen-table">${esc(r.tableName)}</div>`}</td></tr>
+        ${isCustomer ? `<tr><td>Waktu</td><td>${printTime}</td></tr>` : `<tr><td>Waktu Print</td><td>${printTime}</td></tr>`}
+        ${isCustomer ? `<tr><td>Pembayaran</td><td>${methodLabel} <span class="${r.paymentStatus === 'PAID' ? 'badge-paid' : 'badge-unpaid'}">${paidLabel}</span></td></tr>` : ''}
+        ${isCustomer && r.customerType === 'STUDENT' && r.studentName ? `<tr><td>Pelajar</td><td>${esc(r.studentName)}</td></tr>` : ''}
+      </table>
+    </div>
+    <div class="section-title">${isCustomer ? 'Item Pesanan' : (isDrink ? '☕ Menu Minuman' : '🍽️ Menu Makanan')}</div>
+    <table class="items">${itemRows}</table>
+    ${isCustomer ? `
+    <div class="total-section">
+      <table>
+        <tr><td>Subtotal</td><td>${money(r.subtotal)}</td></tr>
+        ${r.totalSavings ? `<tr><td>Diskon Pelajar</td><td>- ${money(r.totalSavings)}</td></tr>` : ''}
+        ${r.serviceFee ? `<tr><td>Biaya Layanan</td><td>${money(r.serviceFee)}</td></tr>` : ''}
+        ${r.tax ? `<tr><td>Pajak</td><td>${money(r.tax)}</td></tr>` : ''}
+        <tr class="grand-total"><td>TOTAL</td><td>${money(r.total)}</td></tr>
+      </table>
+    </div>` : ''}
+    ${r.note ? `<div class="divider">- - - - - - - - - - - - - - - - -</div><div style="font-size:10.5px;">📝 Catatan: <b>${esc(r.note)}</b></div>` : ''}
+    <div class="footer">
+      ${isCustomer ? `<div>Terima kasih atas kunjungan Anda! ☕</div><div>${esc(r.cafeName || 'Cafe Campus')} &bull; ${printTime}</div>` : `<div>Tiket pesanan stasiun • ${printTime}</div><div style="margin-top:3px;font-size:9px;">${esc(r.cafeName || 'Cafe Campus')}</div>`}
+    </div>
+  </div>`;
+}
+
+function renderReceiptPrintWindow(r, stationTypes, paperWidthOverride, existingWin = null) {
+  const cfg = getPrinterConfig();
+  const paperWidth = paperWidthOverride || cfg.paperWidth || '80mm';
+  const is58 = paperWidth === '58mm';
+  const bodyWidth = is58 ? '58mm' : '80mm';
+  const baseFontSize = is58 ? '10.5px' : '12px';
+
+  const now = new Date();
+  const printTime = now.toLocaleString('id-ID', { day:'2-digit', month:'short', year:'numeric', hour:'2-digit', minute:'2-digit' });
+
+  const validStations = stationTypes.filter(st => {
+    const meta = getReceiptStationMeta(r, st, cfg);
+    return meta.isCustomer || meta.items.length > 0;
+  });
+  if (!validStations.length) {
+    if (existingWin && !existingWin.closed) existingWin.close();
+    toast('Tidak ada item untuk dicetak.', true);
+    return;
+  }
+
+  const ticketsHtml = validStations.map(st => buildReceiptTicketHtml(r, st, cfg, printTime)).filter(Boolean).join('\n');
+  const firstMeta = getReceiptStationMeta(r, validStations[0], cfg);
+  const isMulti = validStations.length > 1;
+  const stationPillText = isMulti ? `🖨️ CETAK ${validStations.length} STASIUN (${validStations.join(' + ')})` : `${firstMeta.stationIcon} ${firstMeta.stationName}`;
+  const targetText = isMulti ? `${cfg.printer1Name} & ${cfg.printer2Name}` : firstMeta.targetPrinter;
+  const pageTitle = isMulti ? `[MULTI-PRINTER] Pesanan #${esc(r.orderNumber)}` : `${firstMeta.titlePrefix} Pesanan #${esc(r.orderNumber)}`;
 
   const html = `<!DOCTYPE html><html lang="id"><head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>${titlePrefix} Pesanan #${esc(r.orderNumber)}</title>
+    <title>${pageTitle}</title>
     <style>
+      :root { --paper-w: ${bodyWidth}; --paper-fs: ${baseFontSize}; }
       * { margin:0; padding:0; box-sizing:border-box; }
-      @page {
-        margin: 0;
-        size: auto;
-      }
+      @page { margin: 0; size: auto; }
       body {
         font-family: 'Courier New', Courier, monospace;
-        font-size: ${baseFontSize};
+        font-size: var(--paper-fs);
         color: #000;
         background: #f1f5f9;
         margin: 0;
         padding: 0;
       }
-      .no-print {
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      }
-      .print-control-bar {
-        position: sticky;
-        top: 0;
-        width: 100%;
-        background: #0f172a;
-        color: #fff;
-        padding: 10px 14px;
-        box-shadow: 0 4px 16px rgba(0,0,0,0.25);
-        z-index: 999;
-      }
-      .print-control-inner {
-        max-width: 440px;
-        margin: 0 auto;
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        gap: 8px;
-        flex-wrap: wrap;
-      }
-      .station-pill {
-        display: inline-flex;
-        align-items: center;
-        gap: 4px;
-        background: rgba(255,255,255,0.15);
-        border: 1px solid rgba(255,255,255,0.25);
-        padding: 2px 8px;
-        border-radius: 4px;
-        font-size: 11px;
-        font-weight: bold;
-      }
-      .printer-target-tag {
-        font-size: 11px;
-        color: #94a3b8;
-        display: block;
-        margin-top: 2px;
-      }
-      .printer-target-tag b {
-        color: #38bdf8;
-      }
-      .print-btn-actions {
-        display: flex;
-        align-items: center;
-        gap: 6px;
-      }
-      .btn-print-action {
-        background: #16a34a;
-        color: #fff;
-        border: none;
-        padding: 8px 16px;
-        border-radius: 6px;
-        font-weight: bold;
-        font-size: 12.5px;
-        cursor: pointer;
-        display: inline-flex;
-        align-items: center;
-        gap: 6px;
-        box-shadow: 0 2px 8px rgba(22,163,74,0.4);
-      }
-      .btn-print-action:hover {
-        background: #15803d;
-      }
-      .btn-close-action {
-        background: rgba(255,255,255,0.12);
-        color: #fff;
-        border: 1px solid rgba(255,255,255,0.2);
-        padding: 8px 12px;
-        border-radius: 6px;
-        font-size: 11.5px;
-        cursor: pointer;
-      }
-      .btn-close-action:hover {
-        background: rgba(255,255,255,0.2);
-      }
-      .chrome-guide-box {
-        max-width: 440px;
-        margin: 8px auto 0;
-        background: rgba(234, 179, 8, 0.12);
-        border: 1px solid rgba(234, 179, 8, 0.35);
-        border-radius: 6px;
-        padding: 6px 10px;
-        display: flex;
-        align-items: flex-start;
-        gap: 6px;
-        font-size: 11px;
-        line-height: 1.35;
-        color: #fef08a;
-      }
-      .paper-switch-bar {
-        max-width: 440px;
-        margin: 6px auto 0;
-        display: flex;
-        align-items: center;
-        gap: 6px;
-        font-size: 10.5px;
-        color: #94a3b8;
-      }
-      .paper-pill {
-        background: rgba(255,255,255,0.1);
-        border: 1px solid rgba(255,255,255,0.2);
-        color: #cbd5e1;
-        padding: 2px 7px;
-        border-radius: 4px;
-        cursor: pointer;
-        font-size: 10.5px;
-      }
-      .paper-pill.active {
-        background: #38bdf8;
-        color: #0f172a;
-        font-weight: bold;
-        border-color: #38bdf8;
-      }
-      .receipt-wrapper {
-        display: flex;
-        justify-content: center;
-        padding: 16px 8px 40px;
-      }
-      .receipt-container {
-        width: 100%;
-        max-width: ${bodyWidth};
-        background: #fff;
-        padding: 10px 8px;
-        box-shadow: 0 4px 16px rgba(0,0,0,0.1);
-        border-radius: 4px;
-      }
+      .no-print { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+      .print-control-bar { position: sticky; top: 0; width: 100%; background: #0f172a; color: #fff; padding: 10px 14px; box-shadow: 0 4px 16px rgba(0,0,0,0.25); z-index: 999; }
+      .print-control-inner { max-width: 480px; margin: 0 auto; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+      .station-pill { display: inline-flex; align-items: center; gap: 4px; background: rgba(255,255,255,0.15); border: 1px solid rgba(255,255,255,0.25); padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: bold; }
+      .printer-target-tag { font-size: 11px; color: #94a3b8; display: block; margin-top: 2px; }
+      .printer-target-tag b { color: #38bdf8; }
+      .print-btn-actions { display: flex; align-items: center; gap: 6px; }
+      .btn-print-action { background: #16a34a; color: #fff; border: none; padding: 8px 16px; border-radius: 6px; font-weight: bold; font-size: 12.5px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; box-shadow: 0 2px 8px rgba(22,163,74,0.4); }
+      .btn-print-action:hover { background: #15803d; }
+      .btn-close-action { background: rgba(255,255,255,0.12); color: #fff; border: 1px solid rgba(255,255,255,0.2); padding: 8px 12px; border-radius: 6px; font-size: 11.5px; cursor: pointer; }
+      .btn-close-action:hover { background: rgba(255,255,255,0.2); }
+      .chrome-guide-box { max-width: 480px; margin: 8px auto 0; background: rgba(234, 179, 8, 0.12); border: 1px solid rgba(234, 179, 8, 0.35); border-radius: 6px; padding: 6px 10px; display: flex; align-items: flex-start; gap: 6px; font-size: 11px; line-height: 1.35; color: #fef08a; }
+      .paper-switch-bar { max-width: 480px; margin: 6px auto 0; display: flex; align-items: center; gap: 6px; font-size: 10.5px; color: #94a3b8; flex-wrap: wrap; }
+      .paper-pill { background: rgba(255,255,255,0.1); border: 1px solid rgba(255,255,255,0.2); color: #cbd5e1; padding: 3px 8px; border-radius: 4px; cursor: pointer; font-size: 10.5px; }
+      .paper-pill.active { background: #38bdf8; color: #0f172a; font-weight: bold; border-color: #38bdf8; }
+      .receipt-wrapper { display: flex; flex-direction: column; align-items: center; gap: 16px; padding: 16px 8px 40px; }
+      .receipt-container { width: 100%; max-width: var(--paper-w); font-size: var(--paper-fs); background: #fff; padding: 10px 8px; box-shadow: 0 4px 16px rgba(0,0,0,0.1); border-radius: 4px; }
+      .receipt-container + .receipt-container { break-before: page; page-break-before: always; }
+      .receipt-container.hidden-station { display: none !important; }
       .cafe-name { font-size: 15px; font-weight: bold; text-align: center; margin-bottom: 2px; }
       .cafe-addr { font-size: 9.5px; text-align: center; color: #333; }
       .kitchen-header { font-size: 18px; font-weight: bold; text-align: center; padding: 6px 0 2px; letter-spacing: 1px; }
@@ -4517,7 +4658,7 @@ function printKitchenReceipt(r, type, paperWidthOverride) {
       .order-info td:last-child { text-align: right; font-weight: bold; }
       .section-title { font-size: 10px; text-transform: uppercase; letter-spacing: 1px; border-top: 1px dashed #000; padding-top: 4px; margin-top: 6px; margin-bottom: 4px; font-weight: bold; }
       table.items { width: 100%; border-collapse: collapse; }
-      table.items td { padding: 3px 1px; vertical-align: top; font-size: ${baseFontSize}; }
+      table.items td { padding: 3px 1px; vertical-align: top; font-size: var(--paper-fs); }
       td.qty  { width: 22px; font-weight: bold; white-space: nowrap; }
       td.name { width: auto; }
       td.price { text-align: right; white-space: nowrap; font-weight: bold; }
@@ -4536,33 +4677,17 @@ function printKitchenReceipt(r, type, paperWidthOverride) {
 
       @media print {
         .no-print { display: none !important; }
-        body {
-          background: #fff !important;
-          width: ${bodyWidth} !important;
-          margin: 0 !important;
-          padding: 2mm 0 !important;
-        }
-        .receipt-wrapper {
-          padding: 0 !important;
-          margin: 0 !important;
-          display: block !important;
-        }
-        .receipt-container {
-          box-shadow: none !important;
-          border: none !important;
-          width: 100% !important;
-          max-width: ${bodyWidth} !important;
-          padding: 0 !important;
-          margin: 0 !important;
-        }
+        body { background: #fff !important; width: var(--paper-w) !important; margin: 0 !important; padding: 2mm 0 !important; }
+        .receipt-wrapper { padding: 0 !important; margin: 0 !important; display: block !important; }
+        .receipt-container { box-shadow: none !important; border: none !important; width: 100% !important; max-width: var(--paper-w) !important; padding: 0 !important; margin: 0 !important; }
       }
     </style>
   </head><body>
     <div class="no-print print-control-bar">
       <div class="print-control-inner">
         <div>
-          <span class="station-pill">${stationIcon} ${stationName}</span>
-          <span class="printer-target-tag">🎯 Tujuan: <b>${esc(targetPrinter)}</b></span>
+          <span class="station-pill">${stationPillText}</span>
+          <span class="printer-target-tag">🎯 Tujuan: <b id="printerTargetLabel">${esc(targetText)}</b></span>
         </div>
         <div class="print-btn-actions">
           <button type="button" class="btn-print-action" id="btnWinPrint" onclick="window.print()">
@@ -4574,76 +4699,74 @@ function printKitchenReceipt(r, type, paperWidthOverride) {
       <div class="chrome-guide-box">
         <span>💡</span>
         <div>
-          <b>Tips Chrome:</b> Jika tombol dialog bertuliskan <u>"Save"</u> (Save as PDF), klik opsi <b>"Destination"</b> di sebelah kanan &rarr; pilih <b>"${esc(targetPrinter)}"</b>. Setelah dipilih sekali, Chrome akan otomatis mengingat printer tersebut!
+          <b>Tips Chrome / Multi-Printer:</b> Jika masih bertuliskan <u>"Save"</u> (PDF), pilih <b>Destination</b> &rarr; printer thermal tujuan (<b>${esc(targetText)}</b>). ${isMulti ? 'Gunakan tombol filter stasiun di bawah bila ingin mencetak terpisah ke Printer 1 lalu Printer 2.' : 'Setelah dipilih sekali, Chrome mengingat printer tersebut.'}
         </div>
       </div>
       <div class="paper-switch-bar">
-        <span>Lebar Kertas:</span>
-        <button type="button" class="paper-pill ${!is58 ? 'active' : ''}" onclick="switchPaper('80mm')">80mm (Standar)</button>
-        <button type="button" class="paper-pill ${is58 ? 'active' : ''}" onclick="switchPaper('58mm')">58mm (Mini)</button>
+        <span>Kertas:</span>
+        <button type="button" class="paper-pill paper-btn ${!is58 ? 'active' : ''}" onclick="switchPaper('80mm')">80mm</button>
+        <button type="button" class="paper-pill paper-btn ${is58 ? 'active' : ''}" onclick="switchPaper('58mm')">58mm</button>
+        ${isMulti ? `<span style="margin-left:8px;">Stasiun:</span>
+          <button type="button" class="paper-pill station-btn active" onclick="filterStation('ALL', '${esc(targetText)}', this)">Semua</button>
+          ${validStations.includes('CUSTOMER') ? `<button type="button" class="paper-pill station-btn" onclick="filterStation('CUSTOMER', '${esc(cfg.printer1Name)}', this)">🧾 Kasir</button>` : ''}
+          ${validStations.includes('DRINK') ? `<button type="button" class="paper-pill station-btn" onclick="filterStation('DRINK', '${esc(cfg.printer1Name)}', this)">☕ P1 Barista</button>` : ''}
+          ${validStations.includes('FOOD') ? `<button type="button" class="paper-pill station-btn" onclick="filterStation('FOOD', '${esc(cfg.printer2Name)}', this)">🍽️ P2 Dapur</button>` : ''}` : ''}
       </div>
     </div>
 
-    <div class="receipt-wrapper">
-      <div class="receipt-container" id="receiptContent">
-        ${header}
-        <div class="order-info">
-          <table>${!isCustomer ? `<tr><td>No. Pesanan</td><td class="kitchen-order-num">#${esc(r.orderNumber.replace('CC-',''))}</td></tr>` : `<tr><td>No. Pesanan</td><td>#${esc(r.orderNumber)}</td></tr>`}
-            ${r.queueNumber ? `<tr><td>No. Antrean</td><td style="font-size:14px;font-weight:bold;color:#b45309;">${esc(r.queueNumber)}</td></tr>` : ''}
-            <tr><td>Meja</td><td>${isCustomer ? esc(r.tableName) : `<div class="kitchen-table">${esc(r.tableName)}</div>`}</td></tr>
-            ${isCustomer ? `<tr><td>Waktu</td><td>${printTime}</td></tr>` : `<tr><td>Waktu Print</td><td>${printTime}</td></tr>`}
-            ${isCustomer ? `<tr><td>Pembayaran</td><td>${methodLabel} <span class="${r.paymentStatus === 'PAID' ? 'badge-paid' : 'badge-unpaid'}">${paidLabel}</span></td></tr>` : ''}
-            ${isCustomer && r.customerType === 'STUDENT' && r.studentName ? `<tr><td>Pelajar</td><td>${esc(r.studentName)}</td></tr>` : ''}
-          </table>
-        </div>
-        <div class="section-title">${isCustomer ? 'Item Pesanan' : (isDrink ? '☕ Menu Minuman' : '🍽️ Menu Makanan')}</div>
-        <table class="items">${itemRows}</table>
-        ${isCustomer ? `
-        <div class="total-section">
-          <table>
-            <tr><td>Subtotal</td><td>${money(r.subtotal)}</td></tr>
-            ${r.totalSavings ? `<tr><td>Diskon Pelajar</td><td>- ${money(r.totalSavings)}</td></tr>` : ''}
-            ${r.serviceFee ? `<tr><td>Biaya Layanan</td><td>${money(r.serviceFee)}</td></tr>` : ''}
-            ${r.tax ? `<tr><td>Pajak</td><td>${money(r.tax)}</td></tr>` : ''}
-            <tr class="grand-total"><td>TOTAL</td><td>${money(r.total)}</td></tr>
-          </table>
-        </div>` : ''}
-        ${r.note ? `<div class="divider">- - - - - - - - - - - - - - - - -</div><div style="font-size:10.5px;">📝 Catatan: <b>${esc(r.note)}</b></div>` : ''}
-        <div class="footer">
-          ${isCustomer ? `<div>Terima kasih atas kunjungan Anda! ☕</div><div>${esc(r.cafeName || 'Cafe Campus')} &bull; ${printTime}</div>` : `<div>Tiket pesanan stasiun • ${printTime}</div><div style="margin-top:3px;font-size:9px;">${esc(r.cafeName || 'Cafe Campus')}</div>`}
-        </div>
-      </div>
+    <div class="receipt-wrapper" id="receiptWrapper">
+      ${ticketsHtml}
     </div>
 
     <script>
       function switchPaper(w) {
         var is58 = w === '58mm';
-        var c = document.getElementById('receiptContent');
-        if (c) {
-          c.style.maxWidth = is58 ? '58mm' : '80mm';
-          c.style.fontSize = is58 ? '10.5px' : '12px';
-        }
-        var pills = document.querySelectorAll('.paper-pill');
-        pills.forEach(function(p) {
+        document.documentElement.style.setProperty('--paper-w', is58 ? '58mm' : '80mm');
+        document.documentElement.style.setProperty('--paper-fs', is58 ? '10.5px' : '12px');
+        document.querySelectorAll('.paper-btn').forEach(function(p) {
           if (p.textContent.indexOf(w) !== -1) p.classList.add('active');
           else p.classList.remove('active');
+        });
+      }
+      function filterStation(st, targetName, btn) {
+        document.querySelectorAll('.station-btn').forEach(function(b) { b.classList.remove('active'); });
+        if (btn) btn.classList.add('active');
+        var lbl = document.getElementById('printerTargetLabel');
+        if (lbl && targetName) lbl.textContent = targetName;
+        document.querySelectorAll('[data-station-ticket]').forEach(function(el) {
+          if (st === 'ALL' || el.getAttribute('data-station-ticket') === st) el.classList.remove('hidden-station');
+          else el.classList.add('hidden-station');
         });
       }
     </script>
   </body></html>`;
 
-  const w = window.open('', '_blank', 'width=460,height=680,scrollbars=yes');
+  const w = existingWin && !existingWin.closed ? existingWin : window.open('', '_blank', 'width=500,height=720,scrollbars=yes');
   if (!w) { toast('Pop-up diblokir browser. Izinkan pop-up untuk mencetak struk.', true); return; }
-  w.document.write(html);
-  w.document.close();
   if (cfg.autoPrintPrompt !== false) {
     w.onload = () => {
       w.focus();
-      setTimeout(() => {
-        try { w.print(); } catch(e){}
-      }, 250);
+      setTimeout(() => { try { w.print(); } catch(e){} }, 250);
     };
   }
+  w.document.open();
+  w.document.write(html);
+  w.document.close();
+}
+
+function printKitchenReceipt(r, type, paperWidthOverride, existingWin = null) {
+  const isCustomer = type === 'CUSTOMER';
+  const items = isCustomer ? r.items : (type === 'DRINK' ? r.drinkItems : r.foodItems);
+  if (!isCustomer && (!items || items.length === 0)) {
+    if (existingWin && !existingWin.closed) existingWin.close();
+    toast(`Tidak ada item ${type === 'DRINK' ? 'minuman' : 'makanan'} di pesanan ini.`, true);
+    return;
+  }
+  renderReceiptPrintWindow(r, [type], paperWidthOverride, existingWin);
+}
+
+function printMultiStationReceipts(r, stationTypes, paperWidthOverride, existingWin = null) {
+  renderReceiptPrintWindow(r, stationTypes, paperWidthOverride, existingWin);
 }
 
 async function menuAdminPage(user) {
@@ -4705,7 +4828,7 @@ function categoryModal(c, onDone) {
       if (!name) return toast('Nama kategori wajib diisi.', true);
       const kitchenType = d.querySelector('input[name="kitchenType"]:checked')?.value || 'DRINK';
       if (c) await api('/admin/categories/' + c.id, { method: 'PATCH', body: JSON.stringify({ name, active, kitchenType }) });
-      else await api('/admin/categories', { method: 'POST', body: JSON.stringify({ name }) });
+      else await api('/admin/categories', { method: 'POST', body: JSON.stringify({ name, kitchenType }) });
       d.remove(); toast('Kategori disimpan'); onDone();
     } catch (e) { toast(e.message, true); }
   };
@@ -4718,8 +4841,8 @@ async function tablesPage(user) {
   bindAdminChrome('tables');
   $$('[data-del-table]').forEach(b => b.onclick = async () => { const t = tables.find(x => x.id === b.dataset.delTable); if (!t) return; if (!(await confirmDialog({ title: 'Hapus Meja?', message: `"${t.name}" akan dihapus. Jika meja ini sudah punya riwayat pesanan, sistem hanya menonaktifkannya supaya laporan tetap utuh.`, ok: 'Hapus', danger: true }))) return; try { const r = await api('/admin/tables/' + t.id, { method: 'DELETE' }); toast(r.mode === 'deleted' ? 'Meja dihapus permanen' : 'Meja punya riwayat pesanan, jadi hanya dinonaktifkan'); tablesPage(user); } catch (e) { toast(e.message, true); } });
   $('#addTable').onclick = () => tableModal(null, () => tablesPage(user));   $$('[data-edit-table]').forEach(b => b.onclick = () => tableModal(tables.find(t => t.id === b.dataset.editTable), () => tablesPage(user)));
-  $$('[data-open]').forEach(b => b.onclick = () => window.open('/order/' + encodeURIComponent(b.dataset.open), '_blank'));$$
-('[data-rotate]').forEach(b => b.onclick = async () => { if (!(await confirmDialog({ title: 'Buat QR Baru?', message: 'QR lama langsung tidak berlaku setelah token dirotasi.', ok: 'Rotate QR' }))) return; await api('/admin/tables/' + b.dataset.rotate, { method: 'PATCH', body: JSON.stringify({ rotateToken: true }) }); toast('QR baru berhasil dibuat'); tablesPage(user); });
+  $$('[data-open]').forEach(b => b.onclick = () => window.open('/order/' + encodeURIComponent(b.dataset.open), '_blank'));
+  $$('[data-rotate]').forEach(b => b.onclick = async () => { if (!(await confirmDialog({ title: 'Buat QR Baru?', message: 'QR lama langsung tidak berlaku setelah token dirotasi.', ok: 'Rotate QR' }))) return; await api('/admin/tables/' + b.dataset.rotate, { method: 'PATCH', body: JSON.stringify({ rotateToken: true }) }); toast('QR baru berhasil dibuat'); tablesPage(user); });
 }
 
 function tableModal(t, onDone) {
@@ -4730,11 +4853,15 @@ function tableModal(t, onDone) {
 
 async function paymentsPage(user) {
   let method = '';
+  const isQrisMethod = m => m === 'QRIS' || m === 'QRIS_DEMO';
   const load = async () => {
-    const orders = await api('/admin/orders'); const paid = orders.filter(o => o.payment.status === 'PAID' && (!method || o.payment.method === method));
-    const total = paid.reduce((s, o) => s + o.total, 0); const qris = paid.filter(o => o.payment.method === 'QRIS_DEMO').reduce((s, o) => s + o.total, 0); const cash = paid.filter(o => o.payment.method === 'CASH').reduce((s, o) => s + o.total, 0);
+    const orders = await api('/admin/orders');
+    const paid = orders.filter(o => o.payment?.status === 'PAID' && (!method || (method === 'QRIS' ? isQrisMethod(o.payment?.method) : o.payment?.method === method)));
+    const total = paid.reduce((s, o) => s + o.total, 0);
+    const qris = paid.filter(o => isQrisMethod(o.payment?.method)).reduce((s, o) => s + o.total, 0);
+    const cash = paid.filter(o => o.payment?.method === 'CASH').reduce((s, o) => s + o.total, 0);
     document.body.className = 'admin-body';
-    document.body.innerHTML = adminShell(`${adminTop('Laporan Pembayaran', 'Monitor penerimaan transaksi dari QRIS maupun tunai di kasir.')}<section class="payment-metrics"><div class="pay-metric"><span>Total Hari Ini</span><strong>${money(total)}</strong><i>${icon('wallet', 19)}</i></div><div class="pay-metric blue"><span>Metode QRIS</span><strong>${money(qris)}</strong><i>QR</i></div><div class="pay-metric green"><span>Bayar di Kasir</span><strong>${money(cash)}</strong><i>${icon('cash', 19)}</i></div></section><div class="payment-toolbar"><button class="date-filter">${icon('calendar', 16)} Hari Ini (${new Date().toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric' })})</button><select id="payMethod"><option value="">Semua Metode</option><option value="QRIS_DEMO" ${method === 'QRIS_DEMO' ? 'selected' : ''}>QRIS</option><option value="CASH" ${method === 'CASH' ? 'selected' : ''}>Tunai</option></select><button class="btn btn-outline" id="csv">${icon('download', 16)} Unduh CSV</button></div><section class="admin-panel">${paymentTable(paid)}</section>`, 'payments', user);
+    document.body.innerHTML = adminShell(`${adminTop('Laporan Pembayaran', 'Monitor penerimaan transaksi dari QRIS maupun tunai di kasir.')}<section class="payment-metrics"><div class="pay-metric"><span>Total Hari Ini</span><strong>${money(total)}</strong><i>${icon('wallet', 19)}</i></div><div class="pay-metric blue"><span>Metode QRIS</span><strong>${money(qris)}</strong><i>QR</i></div><div class="pay-metric green"><span>Bayar di Kasir</span><strong>${money(cash)}</strong><i>${icon('cash', 19)}</i></div></section><div class="payment-toolbar"><button class="date-filter">${icon('calendar', 16)} Hari Ini (${new Date().toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric' })})</button><select id="payMethod"><option value="">Semua Metode</option><option value="QRIS" ${method === 'QRIS' ? 'selected' : ''}>QRIS</option><option value="CASH" ${method === 'CASH' ? 'selected' : ''}>Tunai</option></select><button class="btn btn-outline" id="csv">${icon('download', 16)} Unduh CSV</button></div><section class="admin-panel">${paymentTable(paid)}</section>`, 'payments', user);
     bindAdminChrome('payments'); $('#payMethod').onchange = e => { method = e.target.value; load() }; $('#csv').onclick = () => downloadPaymentsCSV(paid);
   };
   await load(); setupAdminRealtime(load);
@@ -4742,11 +4869,11 @@ async function paymentsPage(user) {
 
 function paymentTable(orders) {
   if (!orders.length) return '<div class="admin-empty">Belum ada transaksi berhasil.</div>';
-  return `<div class="responsive-table"><table class="admin-table payment-table"><thead><tr><th>No. Pesanan</th><th>Meja</th><th>Tipe</th><th>Metode</th><th>Jumlah Transaksi</th><th>Status</th><th>Waktu</th></tr></thead><tbody>${orders.map(o => `<tr><td data-label="Pesanan"><b>#${esc(o.orderNumber)}</b></td><td data-label="Meja">${esc(o.tableName)}</td><td data-label="Tipe">${o.customerType === 'STUDENT' ? `<span class="badge-role-student">🎓 Pelajar</span>` : `<span class="badge-role-regular">☕ Umum</span>`}</td><td data-label="Metode">${o.payment.method === 'QRIS_DEMO' ? '<span class="payment-badge qris">QRIS</span>' : '<span class="payment-badge cash">Tunai</span>'}</td><td data-label="Jumlah"><b>${money(o.total)}</b></td><td data-label="Status"><span class="status-badge status-ready">Berhasil</span></td><td data-label="Waktu">${formatTime(o.payment.paidAt || o.createdAt)}</td></tr>`).join('')}</tbody></table></div>`;
+  return `<div class="responsive-table"><table class="admin-table payment-table"><thead><tr><th>No. Pesanan</th><th>Meja</th><th>Tipe</th><th>Metode</th><th>Jumlah Transaksi</th><th>Status</th><th>Waktu</th></tr></thead><tbody>${orders.map(o => `<tr><td data-label="Pesanan"><b>#${esc(o.orderNumber)}</b></td><td data-label="Meja">${esc(o.tableName)}</td><td data-label="Tipe">${o.customerType === 'STUDENT' ? `<span class="badge-role-student">🎓 Pelajar</span>` : `<span class="badge-role-regular">☕ Umum</span>`}</td><td data-label="Metode">${(o.payment?.method === 'QRIS' || o.payment?.method === 'QRIS_DEMO') ? '<span class="payment-badge qris">QRIS</span>' : '<span class="payment-badge cash">Tunai</span>'}</td><td data-label="Jumlah"><b>${money(o.total)}</b></td><td data-label="Status"><span class="status-badge status-ready">Berhasil</span></td><td data-label="Waktu">${formatTime(o.payment.paidAt || o.createdAt)}</td></tr>`).join('')}</tbody></table></div>`;
 }
 
 function downloadPaymentsCSV(orders) {
-  const rows = [['No Pesanan', 'Meja', 'Tipe', 'Kampus', 'NIM', 'Metode', 'Jumlah', 'Diskon Hemat', 'Status', 'Waktu'], ...orders.map(o => [o.orderNumber, o.tableName, o.customerType || 'REGULAR', o.studentInfo?.campus || '', o.studentInfo?.studentId || '', o.payment.method === 'QRIS_DEMO' ? 'QRIS' : 'Tunai', o.total, o.totalSavings || 0, 'Berhasil', o.payment.paidAt || o.createdAt])];
+  const rows = [['No Pesanan', 'Meja', 'Tipe', 'Kampus', 'NIM', 'Metode', 'Jumlah', 'Diskon Hemat', 'Status', 'Waktu'], ...orders.map(o => [o.orderNumber, o.tableName, o.customerType || 'REGULAR', o.studentInfo?.campus || '', o.studentInfo?.studentId || '', (o.payment?.method === 'QRIS' || o.payment?.method === 'QRIS_DEMO') ? 'QRIS' : 'Tunai', o.total, o.totalSavings || 0, 'Berhasil', o.payment.paidAt || o.createdAt])];
   const csv = rows.map(r => r.map(v => `"${String(v).replaceAll('"', '""')}"`).join(',')).join('\r\n');
   const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' })); a.download = 'Cafe-Campus-Pembayaran.csv'; a.click(); URL.revokeObjectURL(a.href);
 }
@@ -5154,7 +5281,7 @@ function openDigitalKtmModal(studentInfo) {
 async function kdsPage(user) {
   let activeStation = 'ALL'; // 'ALL', 'DRINK', 'FOOD'
   const loadKds = async () => {
-    const orders = await api('/admin/orders');
+    const orders = await api('/kds/orders');
     const activeOrders = orders.filter(o => ['NEW', 'PROCESSING', 'READY'].includes(o.status));
     
     document.body.className = 'admin-body kds-page-body';
@@ -5293,7 +5420,7 @@ function bindKdsActions(onUpdate) {
     const num = b.dataset.kdsBump;
     const next = b.dataset.next;
     try {
-      await api('/admin/orders/' + encodeURIComponent(num) + '/status', {
+      await api('/kds/orders/' + encodeURIComponent(num) + '/bump', {
         method: 'PATCH',
         body: JSON.stringify({ status: next })
       });
@@ -5315,10 +5442,10 @@ function bindKdsActions(onUpdate) {
 // MASTER DATA FAKULTAS (CRUD)
 // ==========================================
 async function facultiesAdminPage(user) {
-  const list = await api('/public/faculties');
+  const list = await api('/admin/faculties');
   document.body.className = 'admin-body';
   document.body.innerHTML = adminShell(`
-    ${adminTop('Master Data Fakultas & Tema KTM', 'Kelola daftar fakultas, kode, dan warna tema kartu mahasiswa digital.', `
+    ${adminTop('Master Data Fakultas & Tema KTM', 'Kelola daftar fakultas, kode, status aktif, dan warna tema kartu mahasiswa digital.', `
       <button class="btn btn-primary" id="btnAddFaculty">${icon('plus', 16)} Tambah Fakultas</button>
     `)}
     <section class="admin-panel">
@@ -5330,12 +5457,15 @@ async function facultiesAdminPage(user) {
               <th>Nama Fakultas</th>
               <th style="width:140px;">Warna Tema KTM</th>
               <th style="width:160px;">Preview Badge</th>
+              <th style="width:100px;">Status</th>
               <th style="width:100px;text-align:right;">Aksi</th>
             </tr>
           </thead>
           <tbody>
-            ${list.map(f => `
-              <tr>
+            ${list.map(f => {
+              const isAct = f.isActive !== false && f.is_active !== 0 && f.is_active !== false;
+              return `
+              <tr class="${isAct ? '' : 'archived'}">
                 <td><b>${esc(f.code)}</b></td>
                 <td><strong>${esc(f.name)}</strong></td>
                 <td>
@@ -5349,12 +5479,15 @@ async function facultiesAdminPage(user) {
                     🎓 ${esc(f.code)} Card
                   </span>
                 </td>
+                <td>
+                  <span class="status-badge ${isAct ? 'status-ready' : 'status-cancelled'}">${isAct ? 'Aktif' : 'Nonaktif'}</span>
+                </td>
                 <td style="text-align:right;">
                   <button class="icon-btn" data-edit-faculty="${esc(f.id)}" title="Edit">${icon('edit', 16)}</button>
                   <button class="icon-btn icon-btn-danger" data-del-faculty="${esc(f.id)}" title="Hapus">${icon('trash', 16)}</button>
                 </td>
-              </tr>
-            `).join('')}
+              </tr>`;
+            }).join('')}
           </tbody>
         </table>
       </div>
@@ -5380,6 +5513,7 @@ async function facultiesAdminPage(user) {
 }
 
 function facultyModal(f, onDone) {
+  let isActive = f ? (f.isActive !== false && f.is_active !== 0 && f.is_active !== false) : true;
   const d = modal(`
     <div class="dialog">
       <h3>${f ? 'Edit Fakultas' : 'Tambah Fakultas Baru'}</h3>
@@ -5394,6 +5528,7 @@ function facultyModal(f, onDone) {
         <input type="color" id="fColorPicker" value="${esc(f?.colorTheme || '#0284c7')}" style="width:48px;height:38px;padding:2px;border-radius:8px;border:1px solid var(--line);cursor:pointer;">
         <input class="input" id="fColor" value="${esc(f?.colorTheme || '#0284c7')}" placeholder="#0284c7" style="flex:1;">
       </div>
+      ${f ? `<label class="switch-setting" style="margin-top:14px;"><span><b>Status Fakultas Aktif</b><small>Nonaktifkan jika tidak ingin ditampilkan pada pilihan publik.</small></span><button type="button" class="switch ${isActive ? 'on' : ''}" id="fActive"><i></i></button></label>` : ''}
       <div class="dialog-actions" style="margin-top:18px;">
         <button class="btn btn-soft" data-modal-close>Batal</button>
         <button class="btn btn-primary" id="btnSaveFaculty">Simpan Fakultas</button>
@@ -5405,6 +5540,8 @@ function facultyModal(f, onDone) {
   const text = $('#fColor', d);
   picker.oninput = () => text.value = picker.value;
   text.oninput = () => { if (/^#[0-9A-Fa-f]{6}$/.test(text.value)) picker.value = text.value; };
+  const fActSw = $('#fActive', d);
+  if (fActSw) fActSw.onclick = () => { isActive = !isActive; fActSw.classList.toggle('on', isActive); };
 
   $('#btnSaveFaculty', d).onclick = async () => {
     const name = $('#fName', d).value.trim();
@@ -5416,7 +5553,7 @@ function facultyModal(f, onDone) {
       if (f) {
         await api('/admin/faculties/' + encodeURIComponent(f.id), {
           method: 'PATCH',
-          body: JSON.stringify({ name, code, colorTheme })
+          body: JSON.stringify({ name, code, colorTheme, isActive })
         });
       } else {
         const id = ($('#fId', d).value.trim() || ('fac-' + code.toLowerCase().replace(/[^a-z0-9]/g, '')));
@@ -5755,6 +5892,13 @@ async function recipeModal(product, materials, onDone) {
 
   const d = modal(renderModalContent(), 'wide-modal');
 
+  const refreshRecipeBody = () => {
+    const card = $('.modal-card', d);
+    if (card) card.innerHTML = renderModalContent();
+    else d.innerHTML = renderModalContent();
+    bindEvents();
+  };
+
   const bindEvents = () => {
     $('#btnCloseRecipe', d).onclick = () => { d.remove(); onDone(); };
     $$('[data-del-recipe-mat]', d).forEach(b => b.onclick = async () => {
@@ -5764,8 +5908,7 @@ async function recipeModal(product, materials, onDone) {
         });
         toast('Bahan dihapus dari resep');
         recipes = await api('/admin/products/' + encodeURIComponent(product.id) + '/recipe');
-        d.innerHTML = renderModalContent();
-        bindEvents();
+        refreshRecipeBody();
       } catch(e) { toast(e.message, true); }
     });
 
@@ -5782,8 +5925,7 @@ async function recipeModal(product, materials, onDone) {
         });
         toast('Bahan berhasil ditambahkan ke resep');
         recipes = await api('/admin/products/' + encodeURIComponent(product.id) + '/recipe');
-        d.innerHTML = renderModalContent();
-        bindEvents();
+        refreshRecipeBody();
       } catch(e) {
         toast(e.message, true);
         addBtn.disabled = false;
@@ -6004,64 +6146,77 @@ function closeShiftModal(shift, onDone) {
 // ==========================================
 async function auditLogsAdminPage(user) {
   let filterAction = '';
-  const loadLogs = async () => {
-    const logs = await api('/admin/audit');
-    const filtered = filterAction ? logs.filter(l => l.action === filterAction) : logs;
-    const actions = Array.from(new Set(logs.map(l => l.action))).sort();
+  let searchQuery = '';
+  const logs = await api('/admin/audit');
+  const actions = Array.from(new Set(logs.map(l => l.action))).sort();
 
-    document.body.className = 'admin-body';
-    document.body.innerHTML = adminShell(`
-      ${adminTop('Audit Log & Hak Akses', 'Rekam jejak setiap aksi penting sistem: pesanan, perubahan harga/stok, void, dan shift.')}
-      <div class="admin-filters" style="margin-bottom:16px;">
-        <label>${icon('search', 18)}<input id="searchAudit" placeholder="Cari aksi / email / order..."></label>
-        <select id="selAuditAction">
-          <option value="">Semua Aksi (${logs.length})</option>
-          ${actions.map(a => `<option value="${esc(a)}" ${filterAction === a ? 'selected' : ''}>${esc(a)}</option>`).join('')}
-        </select>
-      </div>
-      <section class="admin-panel">
-        <div class="responsive-table">
-          <table class="admin-table">
-            <thead>
-              <tr>
-                <th style="width:130px;">Waktu</th>
-                <th style="width:150px;">Aksi</th>
-                <th style="width:160px;">Pengguna (Aktor)</th>
-                <th style="width:100px;">Target</th>
-                <th>Rincian Metadata</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${filtered.map(l => `
-                <tr>
-                  <td><b>${formatTime(l.at || l.createdAt || l.created_at)}</b></td>
-                  <td>
-                    <span class="badge-role-regular" style="font-weight:700;">${esc(l.action)}</span>
-                  </td>
-                  <td>
-                    <strong>${esc(l.actorName || l.actorEmail || l.user_name || l.userName || 'Staff / Kasir')}</strong>
-                    <br><small class="muted">Role: ${esc(l.actorRole || l.role || 'Staff')}</small>
-                  </td>
-                  <td><code>${esc(l.targetId || l.target_id || '-')}</code></td>
-                  <td>
-                    <pre style="margin:0;font-size:11px;background:#faf6f0;padding:4px 8px;border-radius:6px;max-width:400px;overflow-x:auto;">${esc(JSON.stringify(l.meta || l.details || {}, null, 1))}</pre>
-                  </td>
-                </tr>
-              `).join('')}
-            </tbody>
-          </table>
-        </div>
-      </section>
-    `, 'audit', user);
-
-    bindAdminChrome('audit');
-    $('#selAuditAction').onchange = e => {
-      filterAction = e.target.value;
-      loadLogs();
-    };
+  const renderRows = () => {
+    const q = searchQuery.trim().toLowerCase();
+    const filtered = logs.filter(l => {
+      if (filterAction && l.action !== filterAction) return false;
+      if (!q) return true;
+      const hay = [
+        l.action,
+        l.actorName,
+        l.actorEmail,
+        l.user_name,
+        l.userName,
+        l.targetId,
+        l.target_id,
+        JSON.stringify(l.meta || l.details || {})
+      ].filter(Boolean).join(' ').toLowerCase();
+      return hay.includes(q);
+    });
+    const tbody = $('#auditTableBody');
+    if (!tbody) return;
+    tbody.innerHTML = filtered.length ? filtered.map(l => `
+      <tr>
+        <td><b>${formatTime(l.at || l.createdAt || l.created_at)}</b></td>
+        <td><span class="badge-role-regular" style="font-weight:700;">${esc(l.action)}</span></td>
+        <td>
+          <strong>${esc(l.actorName || l.actorEmail || l.user_name || l.userName || 'Staff / Kasir')}</strong>
+          <br><small class="muted">Role: ${esc(l.actorRole || l.role || 'Staff')}</small>
+        </td>
+        <td><code>${esc(l.targetId || l.target_id || '-')}</code></td>
+        <td>
+          <pre style="margin:0;font-size:11px;background:#faf6f0;padding:4px 8px;border-radius:6px;max-width:400px;overflow-x:auto;">${esc(JSON.stringify(l.meta || l.details || {}, null, 1))}</pre>
+        </td>
+      </tr>
+    `).join('') : '<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:24px;">Tidak ada log audit yang cocok.</td></tr>';
   };
 
-  await loadLogs();
+  document.body.className = 'admin-body';
+  document.body.innerHTML = adminShell(`
+    ${adminTop('Audit Log & Hak Akses', 'Rekam jejak setiap aksi penting sistem: pesanan, perubahan harga/stok, void, dan shift.')}
+    <div class="admin-filters" style="margin-bottom:16px;">
+      <label>${icon('search', 18)}<input id="searchAudit" placeholder="Cari aksi / email / order..." value="${esc(searchQuery)}"></label>
+      <select id="selAuditAction">
+        <option value="">Semua Aksi (${logs.length})</option>
+        ${actions.map(a => `<option value="${esc(a)}" ${filterAction === a ? 'selected' : ''}>${esc(a)}</option>`).join('')}
+      </select>
+    </div>
+    <section class="admin-panel">
+      <div class="responsive-table">
+        <table class="admin-table">
+          <thead>
+            <tr>
+              <th style="width:130px;">Waktu</th>
+              <th style="width:150px;">Aksi</th>
+              <th style="width:160px;">Pengguna (Aktor)</th>
+              <th style="width:100px;">Target</th>
+              <th>Rincian Metadata</th>
+            </tr>
+          </thead>
+          <tbody id="auditTableBody"></tbody>
+        </table>
+      </div>
+    </section>
+  `, 'audit', user);
+
+  bindAdminChrome('audit');
+  renderRows();
+  $('#selAuditAction').onchange = e => { filterAction = e.target.value; renderRows(); };
+  $('#searchAudit').oninput = e => { searchQuery = e.target.value; renderRows(); };
 }
 
 window.addEventListener('offline', () => toast('Koneksi internet terputus.', true));

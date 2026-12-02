@@ -196,19 +196,22 @@ export async function verifyQrisReceiptWithAi({ receiptBase64, expectedTotal, or
 
     const fallbackResult = {
         isAiAvailable: Boolean(geminiInfo.key),
-        isReceipt: true,
-        merchantMatched: true,
-        extractedMerchant: MERCHANT_QRIS.merchantName,
-        amountMatched: true,
-        extractedAmount: expectedTotal,
-        referenceNumber: 'REF-' + Date.now().toString(36).toUpperCase(),
-        bankOrWallet: 'QRIS / M-Banking',
-        transactionTime: new Date().toLocaleString('id-ID'),
+        needsManualReview: true,
+        isReceipt: Boolean(cleanBase64),
+        merchantMatched: false,
+        extractedMerchant: null,
+        amountMatched: false,
+        extractedAmount: null,
+        referenceNumber: null,
+        bankOrWallet: null,
+        transactionTime: null,
         isTampered: false,
-        fraudScore: 5,
-        fraudRisk: 'LOW',
-        isApproved: true,
-        notes: geminiInfo.key ? 'Verifikasi AI dalam proses evaluasi.' : 'Kunci Gemini AI belum dikonfigurasi, dialihkan ke audit manual kasir.'
+        fraudScore: 60,
+        fraudRisk: 'MEDIUM',
+        isApproved: false,
+        notes: !geminiInfo.key
+            ? 'Kunci Gemini AI belum dikonfigurasi. Wajib dicek & diverifikasi manual oleh kasir.'
+            : 'Gagal memverifikasi struk secara otomatis dengan AI. Wajib dicek manual oleh kasir.'
     };
 
     if (!geminiInfo.key || !cleanBase64) {
@@ -437,14 +440,87 @@ const saveBase64Image = (base64Str, subfolder) => {
     }
 };
 
+const getVerifiedStaffUser = (req, allowQueryToken = false) => {
+    const cookieToken = getCookies(req).cc_demo_admin;
+    const authHeader = req.headers.authorization;
+    const bearerToken = (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) ? authHeader.slice(7).trim() : null;
+    const queryToken = (allowQueryToken && typeof req.query?.token === 'string') ? req.query.token.trim() : null;
+    const token = cookieToken || bearerToken || queryToken;
+    if (!token) return null;
+    try {
+        return jwt.verify(token, JWT_SECRET);
+    } catch {
+        return null;
+    }
+};
+
+const verifyOrderAccessOrStaff = (req, ord, bodyToken = null) => {
+    if (getVerifiedStaffUser(req)) return true;
+    const providedAccess = (typeof bodyToken === 'string' && bodyToken.trim()) || (typeof req.query?.access === 'string' && req.query.access.trim()) || '';
+    return Boolean(ord?.payment_ref && providedAccess && providedAccess === ord.payment_ref);
+};
+
 const formatRupiah = n => 'Rp ' + Number(n || 0).toLocaleString('id-ID');
 
-const resolvePhotoUrl = (url, orderNum, type) => {
+const resolvePhotoUrl = (url, orderNum, type, accessToken = null) => {
     if (!url) return null;
     if (url.includes('mockselfie') || url.includes('mockreceipt')) return url;
-    if (url.startsWith('data:image')) return `/api/orders/${orderNum}/photo/${type}`;
-    if (url.startsWith('/api/orders/')) return url;
+    if (url.startsWith('data:image')) {
+        return `/api/orders/${orderNum}/photo/${type}${accessToken ? `?access=${encodeURIComponent(accessToken)}` : ''}`;
+    }
+    if (url.startsWith('/api/orders/')) {
+        return accessToken && !url.includes('access=') ? `${url}${url.includes('?') ? '&' : '?'}access=${encodeURIComponent(accessToken)}` : url;
+    }
     return url;
+};
+
+const syncProductsAvailability = async (conn, materialIds = []) => {
+    const uniqueMatIds = [...new Set((materialIds || []).filter(Boolean))];
+    if (!uniqueMatIds.length) return;
+    const placeholders = uniqueMatIds.map(() => '?').join(',');
+    const [prodRows] = await conn.query(
+        `SELECT DISTINCT product_id FROM product_recipes WHERE raw_material_id IN (${placeholders})`,
+        uniqueMatIds
+    );
+    for (const pr of prodRows) {
+        const [lacking] = await conn.query(
+            `SELECT 1 FROM product_recipes r
+             JOIN raw_materials rm ON r.raw_material_id = rm.id
+             WHERE r.product_id = ? AND rm.current_stock < r.quantity_needed
+             LIMIT 1`,
+            [pr.product_id]
+        );
+        await conn.query('UPDATE products SET is_available = ? WHERE id = ?', [lacking.length === 0 ? 1 : 0, pr.product_id]);
+    }
+};
+
+const restoreOrderMaterials = async (conn, orderId, orderNumber, mutationType = 'ADJUSTMENT', notesText = '') => {
+    const [items] = await conn.query('SELECT product_id, quantity FROM order_items WHERE order_id = ?', [orderId]);
+    const matReturns = new Map();
+    for (const it of items) {
+        if (!it.product_id) continue;
+        const [recipes] = await conn.query('SELECT raw_material_id, quantity_needed FROM product_recipes WHERE product_id = ?', [it.product_id]);
+        for (const r of recipes) {
+            const retQty = Math.round(Number(r.quantity_needed) * Number(it.quantity) * 100) / 100;
+            if (retQty > 0) {
+                matReturns.set(r.raw_material_id, Math.round(((matReturns.get(r.raw_material_id) || 0) + retQty) * 100) / 100);
+            }
+        }
+    }
+    const sortedMatIds = [...matReturns.keys()].sort();
+    for (const mId of sortedMatIds) {
+        const retQty = matReturns.get(mId);
+        await conn.query('SELECT current_stock FROM raw_materials WHERE id = ? FOR UPDATE', [mId]);
+        await conn.query('UPDATE raw_materials SET current_stock = current_stock + ? WHERE id = ?', [retQty, mId]);
+        const [mat] = await conn.query('SELECT current_stock FROM raw_materials WHERE id = ?', [mId]);
+        const newStock = Number(mat[0]?.current_stock || 0);
+        await conn.query(
+            `INSERT INTO stock_mutations (id, raw_material_id, type, quantity, balance_after, reference_order_number, notes)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            [crypto.randomUUID(), mId, mutationType, retQty, newStock, orderNumber, notesText || `Restorasi stok #${orderNumber}`]
+        );
+    }
+    await syncProductsAvailability(conn, sortedMatIds);
 };
 
 // Audit logger helper
@@ -476,15 +552,15 @@ const initPushTable = async () => {
     try {
         await pool.query(`
             CREATE TABLE IF NOT EXISTS push_subscriptions (
-                id INT AUTO_INCREMENT PRIMARY KEY,
-                channel VARCHAR(50) NOT NULL,
-                order_number VARCHAR(100) NULL,
                 endpoint VARCHAR(500) NOT NULL,
+                channel VARCHAR(50) NOT NULL DEFAULT 'customer',
+                order_number VARCHAR(100) NULL,
                 p256dh VARCHAR(255) NOT NULL,
                 auth VARCHAR(255) NOT NULL,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                UNIQUE KEY uniq_ep (endpoint(255))
-            )
+                PRIMARY KEY (endpoint(255)),
+                KEY idx_push_order (order_number)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
         `);
         const [rows] = await pool.query('SELECT * FROM push_subscriptions');
         rows.forEach(r => {
@@ -497,9 +573,10 @@ const initPushTable = async () => {
                 }
             });
         });
-    } catch (e) {}
+    } catch (e) {
+        console.warn('[push] Gagal memuat tabel push_subscriptions:', e.message);
+    }
 };
-initPushTable();
 
 const sendPushNotification = async (channel, orderNumber, payload) => {
     const payloadStr = JSON.stringify(payload);
@@ -531,11 +608,11 @@ const safeWrite = (client, chunk) => {
             client.res.write(chunk);
             return true;
         } else {
-            sseClients.delete(client);
+            client.cleanup?.();
             return false;
         }
     } catch (e) {
-        sseClients.delete(client);
+        client.cleanup?.();
         return false;
     }
 };
@@ -557,7 +634,9 @@ const broadcast = (event, payload) => {
     sseClients.forEach(c => {
         if (event === 'admin-order' && c.channel !== 'admin') return;
         if (event === 'kitchen-order' && c.channel !== 'kitchen' && c.channel !== 'admin') return;
-        if (event === 'order-update' && c.channel === 'customer' && c.order && c.order !== payload.orderNumber) return;
+        if (event === 'order-update' && c.channel !== 'admin' && c.channel !== 'kitchen') {
+            if (!c.order || c.order !== payload.orderNumber) return;
+        }
         safeWrite(c, msg);
     });
 };
@@ -601,22 +680,13 @@ app.get('/api/events', async (req, res) => {
     const { channel, order, access } = req.query;
 
     if (channel === 'admin' || channel === 'kitchen') {
-        const cookieToken = getCookies(req).cc_demo_admin;
-        const authHeader = req.headers.authorization;
-        const queryToken = typeof req.query.token === 'string' ? req.query.token.trim() : null;
-        const token = cookieToken || (authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : null) || queryToken;
-        if (!token) {
+        if (!getVerifiedStaffUser(req, true)) {
             return res.status(401).json({ message: 'Unauthorized: login staff diperlukan' });
         }
-        try {
-            jwt.verify(token, JWT_SECRET);
-        } catch (err) {
-            return res.status(403).json({ message: 'Forbidden: token staff tidak valid' });
+    } else {
+        if (!order || !access) {
+            return res.status(403).json({ message: 'Akses ditolak: nomor pesanan dan token akses diperlukan' });
         }
-    }
-
-    if (order) {
-        if (!access) return res.status(403).json({ message: 'Akses ditolak: token akses pesanan diperlukan' });
         try {
             const [ords] = await pool.query('SELECT payment_ref FROM orders WHERE order_number = ?', [order]);
             if (!ords.length || ords[0].payment_ref !== access) {
@@ -640,7 +710,18 @@ app.get('/api/events', async (req, res) => {
     res.setHeader('X-Accel-Buffering', 'no');
     if (typeof res.flushHeaders === 'function') res.flushHeaders();
 
-    const client = { res, channel: channel || 'customer', order, ip: clientIp };
+    let heartbeat = null;
+    const client = { res, channel: channel || 'customer', order, ip: clientIp, cleaned: false, cleanup: null };
+    const cleanup = () => {
+        if (client.cleaned) return;
+        client.cleaned = true;
+        if (heartbeat) clearInterval(heartbeat);
+        sseClients.delete(client);
+        const cnt = sseIpCounts.get(clientIp) || 1;
+        if (cnt <= 1) sseIpCounts.delete(clientIp);
+        else sseIpCounts.set(clientIp, cnt - 1);
+    };
+    client.cleanup = cleanup;
     sseClients.add(client);
 
     safeWrite(client, 'retry: 3000\n\n');
@@ -653,27 +734,20 @@ app.get('/api/events', async (req, res) => {
         missed.forEach(e => {
             if (e.event === 'admin-order' && client.channel !== 'admin') return;
             if (e.event === 'kitchen-order' && client.channel !== 'kitchen' && client.channel !== 'admin') return;
-            if (e.event === 'order-update' && client.channel === 'customer' && client.order && client.order !== e.order) return;
+            if (e.event === 'order-update' && client.channel !== 'admin' && client.channel !== 'kitchen') {
+                if (!client.order || client.order !== e.order) return;
+            }
             safeWrite(client, `id: ${e.id}\nevent: ${e.event}\ndata: ${JSON.stringify(e.payload)}\n\n`);
         });
     }
 
-    const heartbeat = setInterval(() => {
+    heartbeat = setInterval(() => {
         if (res.writableEnded || res.destroyed) {
-            clearInterval(heartbeat);
-            sseClients.delete(client);
+            cleanup();
             return;
         }
         safeWrite(client, `: ping\n\n`);
     }, 15000);
-
-    const cleanup = () => {
-        clearInterval(heartbeat);
-        sseClients.delete(client);
-        const cnt = sseIpCounts.get(clientIp) || 1;
-        if (cnt <= 1) sseIpCounts.delete(clientIp);
-        else sseIpCounts.set(clientIp, cnt - 1);
-    };
 
     req.on('close', cleanup);
     req.on('error', cleanup);
@@ -684,16 +758,11 @@ app.get('/api/events/poll', async (req, res) => {
     const { channel, order, access } = req.query;
 
     if (channel === 'admin' || channel === 'kitchen') {
-        const cookieToken = getCookies(req).cc_demo_admin;
-        const authHeader = req.headers.authorization;
-        const queryToken = typeof req.query.token === 'string' ? req.query.token.trim() : null;
-        const token = cookieToken || (authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : null) || queryToken;
-        if (!token) return res.status(401).json({ message: 'Unauthorized' });
-        try { jwt.verify(token, JWT_SECRET); } catch (err) { return res.status(403).json({ message: 'Forbidden' }); }
-    }
-
-    if (order) {
-        if (!access) return res.status(403).json({ message: 'Akses ditolak: token diperlukan' });
+        if (!getVerifiedStaffUser(req, true)) {
+            return res.status(401).json({ message: 'Unauthorized' });
+        }
+    } else {
+        if (!order || !access) return res.status(403).json({ message: 'Akses ditolak: token diperlukan' });
         try {
             const [ords] = await pool.query('SELECT payment_ref FROM orders WHERE order_number = ?', [order]);
             if (!ords.length || ords[0].payment_ref !== access) {
@@ -707,7 +776,9 @@ app.get('/api/events/poll', async (req, res) => {
         if (e.id <= since) return false;
         if (e.event === 'admin-order' && channel !== 'admin') return false;
         if (e.event === 'kitchen-order' && channel !== 'kitchen' && channel !== 'admin') return false;
-        if (e.event === 'order-update' && channel === 'customer' && order && order !== e.order) return false;
+        if (e.event === 'order-update' && channel !== 'admin' && channel !== 'kitchen') {
+            if (!order || order !== e.order) return false;
+        }
         return true;
     }).map(e => ({ id: e.id, event: e.event, data: e.payload, timestamp: e.timestamp }));
 
@@ -757,6 +828,8 @@ app.get('/api/public/settings', async (req, res) => {
             cashEnabled: Boolean(s.cash_enabled),
             soundEnabled: Boolean(s.sound_enabled),
             dailyReportEnabled: Boolean(s.daily_report_enabled),
+            wifiSsid: process.env.WIFI_SSID || 'CafeCampus_FreeWiFi',
+            wifiPass: process.env.WIFI_PASS || 'kopikampus2026',
             geminiActive: Boolean(geminiInfo.key),
             demoMode: IS_DEMO,
             appMode: APP_MODE,
@@ -809,6 +882,13 @@ app.get('/api/public/merchant-qris', (req, res) => {
 // Endpoint SVG QR Bayar Langsung (Untuk scan kamera HP / Simulator)
 app.get('/qr/pay/:orderNumber.svg', async (req, res) => {
     try {
+        const [orders] = await pool.query('SELECT order_number, payment_ref FROM orders WHERE order_number = ?', [req.params.orderNumber]);
+        if (!orders.length) return res.status(404).send('Pesanan tidak ditemukan');
+        const ord = orders[0];
+        if (!IS_DEMO && !verifyOrderAccessOrStaff(req, ord)) {
+            return res.status(403).send('Akses QR pembayaran ditolak');
+        }
+
         let fullBaseUrl;
         if (process.env.APP_URL && process.env.APP_URL.startsWith('http')) {
             fullBaseUrl = process.env.APP_URL.replace(/\/+$/, '');
@@ -822,7 +902,7 @@ app.get('/qr/pay/:orderNumber.svg', async (req, res) => {
             }
             fullBaseUrl = `${protocol}://${host}`;
         }
-        const url = `${fullBaseUrl}/pay/${encodeURIComponent(req.params.orderNumber)}`;
+        const url = `${fullBaseUrl}/pay/${encodeURIComponent(ord.order_number)}?access=${encodeURIComponent(ord.payment_ref || '')}`;
         const svg = await QRCode.toString(url, {
             type: 'svg',
             margin: 2,
@@ -837,12 +917,15 @@ app.get('/qr/pay/:orderNumber.svg', async (req, res) => {
     }
 });
 
-// Endpoint Info Publik Pembayaran Pesanan (Untuk Portal Bayar HP / Simulator)
+// Endpoint Info Pembayaran Pesanan (Terlindungi accessToken / Staf)
 app.get('/api/orders/:orderNum/pay-info', async (req, res) => {
     try {
         const [orders] = await pool.query('SELECT * FROM orders WHERE order_number = ?', [req.params.orderNum]);
         if (!orders.length) return res.status(404).json({ message: 'Pesanan tidak ditemukan' });
         const o = orders[0];
+        if (!verifyOrderAccessOrStaff(req, o)) {
+            return res.status(403).json({ message: 'Akses informasi pembayaran ditolak. Gunakan tautan QR resmi.' });
+        }
         const [items] = await pool.query('SELECT * FROM order_items WHERE order_id = ?', [o.id]);
         res.json({
             orderNumber: o.order_number,
@@ -854,7 +937,6 @@ app.get('/api/orders/:orderNum/pay-info', async (req, res) => {
             paymentMethod: o.payment_method,
             paymentStatus: o.payment_status,
             uniqueCode: o.payment_unique_code || 0,
-            accessToken: o.payment_ref,
             merchantName: MERCHANT_QRIS.merchantName,
             nmid: MERCHANT_QRIS.nmid,
             items: items.map(i => ({
@@ -891,13 +973,12 @@ app.get('/api/public/tables', async (req, res) => {
 
 app.get('/api/public/tables/:token', async (req, res) => {
     try {
-        const [rows] = await pool.query('SELECT * FROM cafe_tables WHERE public_token = ? AND is_active = 1', [req.params.token]);
+        const [rows] = await pool.query(
+            'SELECT * FROM cafe_tables WHERE public_token = ? AND (is_active = 1 OR (? = 1 AND public_token LIKE "demo-table-%"))',
+            [req.params.token, IS_DEMO ? 1 : 0]
+        );
         if (rows.length === 0) {
-            const [testRows] = await pool.query('SELECT * FROM cafe_tables WHERE public_token = ?', [req.params.token]);
-            if (testRows.length) {
-                return res.json({ id: testRows[0].id, name: testRows[0].name, publicToken: testRows[0].public_token, tableNumber: testRows[0].table_number });
-            }
-            return res.status(404).json({ message: 'Meja tidak ditemukan' });
+            return res.status(404).json({ message: 'Meja tidak ditemukan atau sedang dinonaktifkan' });
         }
         res.json({ id: rows[0].id, name: rows[0].name, publicToken: rows[0].public_token, tableNumber: rows[0].table_number });
     } catch(e) { res.status(500).json({message: e.message}); }
@@ -905,7 +986,10 @@ app.get('/api/public/tables/:token', async (req, res) => {
 
 app.post('/api/public/tables/:token/call-waiter', async (req, res) => {
     try {
-        const [tables] = await pool.query('SELECT * FROM cafe_tables WHERE public_token = ? AND (is_active = 1 OR public_token LIKE "demo-table-%")', [req.params.token]);
+        const [tables] = await pool.query(
+            'SELECT * FROM cafe_tables WHERE public_token = ? AND (is_active = 1 OR (? = 1 AND public_token LIKE "demo-table-%"))',
+            [req.params.token, IS_DEMO ? 1 : 0]
+        );
         if (!tables.length) return res.status(404).json({ message: 'Meja tidak ditemukan.' });
         const t = tables[0];
         broadcast('admin-order', {
@@ -1005,8 +1089,10 @@ app.get('/api/public/loyalty/:studentId', async (req, res) => {
 
 // OTP Mahasiswa
 const otpStore = new Map();
+const verifiedOtpEmails = new Map();
 const OTP_TTL_MS = 5 * 60 * 1000;
 const CAMPUS_EMAIL_REGEX = /\.(ac\.id|edu)$/i;
+const sha256Buf = val => crypto.createHash('sha256').update(String(val ?? ''), 'utf8').digest();
 
 app.post('/api/public/student/send-otp', otpLimiter, (req, res) => {
     const email = (req.body?.email || '').trim().toLowerCase();
@@ -1018,7 +1104,10 @@ app.post('/api/public/student/send-otp', otpLimiter, (req, res) => {
     }
     const code = String(Math.floor(100000 + Math.random() * 900000));
     otpStore.set(email, { code, expiresAt: Date.now() + OTP_TTL_MS });
-    res.json({ ok: true, demoOtp: code, _demoOnly_otp: code });
+    if (IS_DEMO) {
+        return res.json({ ok: true, demoOtp: code, _demoOnly_otp: code });
+    }
+    return res.json({ ok: true, message: 'Kode verifikasi OTP telah dikirim ke email kampus Anda.' });
 });
 
 app.post('/api/public/student/verify-otp', otpVerifyLimiter, (req, res) => {
@@ -1032,14 +1121,12 @@ app.post('/api/public/student/verify-otp', otpVerifyLimiter, (req, res) => {
         otpStore.delete(email);
         return res.status(400).json({ message: 'Kode OTP sudah kedaluwarsa, kirim ulang.' });
     }
-    const isMatch = crypto.timingSafeEqual(
-        Buffer.from(entry.code.padEnd(10), 'utf8'),
-        Buffer.from(code.padEnd(10), 'utf8')
-    );
+    const isMatch = crypto.timingSafeEqual(sha256Buf(entry.code), sha256Buf(code));
     if (!isMatch) {
         return res.status(400).json({ message: 'Kode OTP salah.' });
     }
     otpStore.delete(email);
+    verifiedOtpEmails.set(email, Date.now() + 30 * 60 * 1000);
     res.json({ ok: true, verified: true });
 });
 
@@ -1073,8 +1160,8 @@ app.post('/api/public/scan-ktm', async (req, res) => {
             base64Data = match[2];
         }
 
-        // Mock test image guard: Jika unit test mengirim dummy 1x1 base64 image (< 300 char) dengan existingInfo valid perguruan tinggi
-        if (base64Data.length < 300 && existingInfo && existingInfo.campus && UNIVERSITY_KEYWORDS_REGEX.test(existingInfo.campus) && !SCHOOL_KEYWORDS_REGEX.test(existingInfo.campus)) {
+        // Mock test image guard: HANYA aktif pada APP_MODE=demo untuk unit test dummy 1x1 png
+        if (IS_DEMO && base64Data.length < 300 && existingInfo && existingInfo.campus && UNIVERSITY_KEYWORDS_REGEX.test(existingInfo.campus) && !SCHOOL_KEYWORDS_REGEX.test(existingInfo.campus)) {
             extracted = {
                 studentName: existingInfo.studentName || 'Mahasiswa Terverifikasi',
                 campus: existingInfo.campus,
@@ -1082,7 +1169,7 @@ app.post('/api/public/scan-ktm', async (req, res) => {
                 facultyName: defaultFac.name,
                 facultyCode: defaultFac.code,
                 studyProgram: existingInfo.studyProgram || 'Sistem Informasi',
-                birthDate: existingInfo.birthDate || '2004-05-14',
+                birthDate: existingInfo.birthDate || null,
                 confidence: '99.5%'
             };
             aiSuccess = true;
@@ -1239,9 +1326,9 @@ Output WAJIB JSON murni tanpa markdown wrapper:
             }
         }
 
-        // Fallback untuk mode pengujian atau existingInfo
+        // Fallback existingInfo hanya diizinkan pada APP_MODE=demo; produksi wajib lolos AI vision
         if (!extracted) {
-            if (existingInfo && existingInfo.campus && UNIVERSITY_KEYWORDS_REGEX.test(existingInfo.campus) && !SCHOOL_KEYWORDS_REGEX.test(existingInfo.campus)) {
+            if (IS_DEMO && existingInfo && existingInfo.campus && UNIVERSITY_KEYWORDS_REGEX.test(existingInfo.campus) && !SCHOOL_KEYWORDS_REGEX.test(existingInfo.campus)) {
                 extracted = {
                     studentName: existingInfo.studentName || 'Mahasiswa Terverifikasi',
                     campus: existingInfo.campus,
@@ -1249,7 +1336,7 @@ Output WAJIB JSON murni tanpa markdown wrapper:
                     facultyName: defaultFac.name,
                     facultyCode: defaultFac.code,
                     studyProgram: existingInfo.studyProgram || 'Sistem Informasi',
-                    birthDate: existingInfo.birthDate || '2004-05-14',
+                    birthDate: existingInfo.birthDate || null,
                     confidence: '95.0%'
                 };
             } else {
@@ -1285,23 +1372,23 @@ Output WAJIB JSON murni tanpa markdown wrapper:
         }
         if (!matchedFac && (targetFacName || targetProg)) {
             const combined = `${targetFacName} ${targetProg}`;
-            if (combined.includes('komputer') || combined.includes('informatika') || combined.includes('sistem informasi') || combined.includes('data science') || combined.includes('ti')) {
+            if (/\b(komputer|informatika|ilkom|sistem informasi|data science|rpl|ti)\b/i.test(combined)) {
                 matchedFac = faculties.find(f => f.code === 'FASILKOM');
-            } else if (combined.includes('teknik') || combined.includes('mesin') || combined.includes('sipil') || combined.includes('elektro') || combined.includes('arsitektur') || combined.includes('industri')) {
+            } else if (/\b(teknik|mesin|sipil|elektro|arsitektur|industri)\b/i.test(combined)) {
                 matchedFac = faculties.find(f => f.code === 'FT');
-            } else if (combined.includes('ekonomi') || combined.includes('bisnis') || combined.includes('manajemen') || combined.includes('akuntansi')) {
+            } else if (/\b(ekonomi|bisnis|manajemen|akuntansi)\b/i.test(combined)) {
                 matchedFac = faculties.find(f => f.code === 'FEB');
-            } else if (combined.includes('kedokteran') || combined.includes('medis') || combined.includes('dokter')) {
+            } else if (/\b(kedokteran|medis|dokter)\b/i.test(combined)) {
                 matchedFac = faculties.find(f => f.code === 'FK');
-            } else if (combined.includes('hukum')) {
+            } else if (/\bhukum\b/i.test(combined)) {
                 matchedFac = faculties.find(f => f.code === 'FH');
-            } else if (combined.includes('sosial') || combined.includes('politik') || combined.includes('komunikasi') || combined.includes('hubungan internasional') || combined.includes('hi')) {
+            } else if (/\b(sosial|politik|komunikasi|hubungan internasional|hi)\b/i.test(combined)) {
                 matchedFac = faculties.find(f => f.code === 'FISIP');
-            } else if (combined.includes('budaya') || combined.includes('sastra') || combined.includes('bahasa') || combined.includes('filsafat') || combined.includes('sejarah')) {
+            } else if (/\b(budaya|sastra|bahasa|filsafat|sejarah)\b/i.test(combined)) {
                 matchedFac = faculties.find(f => f.code === 'FIB');
-            } else if (combined.includes('psikologi')) {
+            } else if (/\bpsikologi\b/i.test(combined)) {
                 matchedFac = faculties.find(f => f.code === 'FPSI');
-            } else if (combined.includes('mipa') || combined.includes('matematika') || combined.includes('fisika') || combined.includes('kimia') || combined.includes('biologi')) {
+            } else if (/\b(mipa|matematika|fisika|kimia|biologi|statistika)\b/i.test(combined)) {
                 matchedFac = faculties.find(f => f.code === 'FMIPA');
             }
         }
@@ -1337,7 +1424,9 @@ Output WAJIB JSON murni tanpa markdown wrapper:
         const generatedEmail = `${nameSlug.split('.').slice(0, 2).join('.')}@${campusDomain}`;
 
         const studyProgram = String(extracted.studyProgram || (matchedFac ? matchedFac.name.replace(/^Fakultas\s+/i, '') : 'Reguler')).trim();
-        const birthDate = extracted.birthDate && /^\d{4}-\d{2}-\d{2}$/.test(extracted.birthDate) ? extracted.birthDate : (existingInfo?.birthDate || '2004-05-14');
+        const birthDate = (extracted.birthDate && /^\d{4}-\d{2}-\d{2}$/.test(extracted.birthDate))
+            ? extracted.birthDate
+            : (IS_DEMO && existingInfo?.birthDate && /^\d{4}-\d{2}-\d{2}$/.test(existingInfo.birthDate) ? existingInfo.birthDate : null);
 
         const finalResult = {
             studentName,
@@ -1631,8 +1720,30 @@ ATURAN MENJAWAB:
     }
 });
 
+const getJakartaTodayISO = () => {
+    const jkt = getJakartaDate();
+    return `${jkt.year}-${String(jkt.month).padStart(2, '0')}-${String(jkt.day).padStart(2, '0')}`;
+};
+
+const calculateCalendarAge = (birthInput) => {
+    if (!birthInput || typeof birthInput !== 'string') return null;
+    const m = String(birthInput).trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (!m) return null;
+    const y = parseInt(m[1], 10);
+    const mo = parseInt(m[2], 10);
+    const d = parseInt(m[3], 10);
+    if (mo < 1 || mo > 12 || d < 1 || d > 31) return null;
+    const probe = new Date(Date.UTC(y, mo - 1, d));
+    if (probe.getUTCFullYear() !== y || probe.getUTCMonth() + 1 !== mo || probe.getUTCDate() !== d) return null;
+
+    const jkt = getJakartaDate();
+    let age = jkt.year - y;
+    if (jkt.month < mo || (jkt.month === mo && jkt.day < d)) age--;
+    return age >= 0 ? age : null;
+};
+
 const generateQueueNumber = async (conn) => {
-    const [rows] = await conn.query('SELECT COUNT(*) as cnt FROM orders WHERE DATE(created_at) = CURDATE()');
+    const [rows] = await conn.query('SELECT COUNT(*) as cnt FROM orders WHERE DATE(created_at) = ?', [getJakartaTodayISO()]);
     const seq = (rows[0]?.cnt || 0) + 1;
     return `Q-${String(seq).padStart(3, '0')}`;
 };
@@ -1807,8 +1918,11 @@ app.post('/api/orders', orderLimiter, async (req, res) => {
 
         const [tables] = parent
             ? await conn.query('SELECT * FROM cafe_tables WHERE id = ? AND is_active = 1', [parent.table_id])
-            : await conn.query('SELECT * FROM cafe_tables WHERE public_token = ? AND (is_active = 1 OR public_token LIKE "demo-table-%")', [b.tableToken]);
-        if (!tables.length) throw new Error('Meja tidak valid.');
+            : await conn.query(
+                'SELECT * FROM cafe_tables WHERE public_token = ? AND (is_active = 1 OR (? = 1 AND public_token LIKE "demo-table-%"))',
+                [b.tableToken, IS_DEMO ? 1 : 0]
+            );
+        if (!tables.length) throw new Error('Meja tidak valid atau sedang dinonaktifkan.');
 
         let subtotal = 0;
         let totalRegularBase = 0;
@@ -1866,16 +1980,13 @@ app.post('/api/orders', orderLimiter, async (req, res) => {
             totalRegularBase += regularFinalPrice * item.quantity;
 
             if (isTobacco) {
-                const bDate = b.studentInfo?.birthDate || b.customerBirthDate;
+                const bDate = b.customerBirthDate || b.studentInfo?.birthDate;
                 if (!bDate) {
                     throw new Error(`Produk tembakau/rokok "${p.name}" wajib verifikasi tanggal lahir (khusus usia 21+).`);
                 }
-                const birth = new Date(bDate);
-                const ageDifMs = Date.now() - birth.getTime();
-                const ageDate = new Date(ageDifMs);
-                const age = Math.abs(ageDate.getUTCFullYear() - 1970);
-                if (isNaN(age) || age < 21) {
-                    throw new Error(`Produk tembakau/rokok "${p.name}" dibatasi untuk usia 21 tahun ke atas (usia Anda: ${isNaN(age) ? 'tidak valid' : age + ' tahun'}).`);
+                const age = calculateCalendarAge(bDate);
+                if (age === null || age < 21) {
+                    throw new Error(`Produk tembakau/rokok "${p.name}" dibatasi untuk usia 21 tahun ke atas (usia Anda: ${age === null ? 'tidak valid' : age + ' tahun'}).`);
                 }
             }
 
@@ -1890,7 +2001,7 @@ app.post('/api/orders', orderLimiter, async (req, res) => {
                 regular_price: regularFinalPrice,
                 savings: lineSavings,
                 line_total: lineTotal,
-                note: '',
+                note: String(item.note || '').trim().slice(0, 255),
                 options_json: JSON.stringify(item.options || {})
             });
         }
@@ -1899,7 +2010,10 @@ app.post('/api/orders', orderLimiter, async (req, res) => {
         const sFee = Math.round(subtotal * sFeePct / 100);
         const tax = Math.round((subtotal + sFee) * taxPct / 100);
         const isQris = b.paymentMethod === 'QRIS' || b.paymentMethod === 'QRIS_DEMO';
-        const uniqueCode = isQris ? (Number(b.paymentUniqueCode) || Math.floor(100 + Math.random() * 899)) : 0;
+        const reqUniqueCode = Number(b.paymentUniqueCode);
+        const uniqueCode = isQris
+            ? ((Number.isInteger(reqUniqueCode) && reqUniqueCode >= 100 && reqUniqueCode <= 999) ? reqUniqueCode : Math.floor(100 + Math.random() * 899))
+            : 0;
         const grandTotal = subtotal + sFee + tax + uniqueCode;
 
         const orderId = crypto.randomUUID();
@@ -1921,21 +2035,15 @@ app.post('/api/orders', orderLimiter, async (req, res) => {
             });
 
             if (rawKtm) {
-                if (rawKtm.includes('mockselfie') || (rawKtm.length <= 255 && !rawKtm.startsWith('data:image'))) {
-                    photoUrl = rawKtm;
-                } else {
-                    const savedPath = saveBase64Image(rawKtm, 'ktm');
-                    photoUrl = rawKtm.startsWith('data:image') ? rawKtm : (savedPath || rawKtm);
-                }
+                photoUrl = rawKtm.startsWith('data:image')
+                    ? rawKtm
+                    : (rawKtm.includes('mockselfie') || rawKtm.length <= 255 ? rawKtm : (saveBase64Image(rawKtm, 'ktm') || rawKtm));
             }
 
             if (rawFace) {
-                if (rawFace.includes('mockselfie') || (rawFace.length <= 255 && !rawFace.startsWith('data:image'))) {
-                    faceUrl = rawFace;
-                } else {
-                    const savedPath = saveBase64Image(rawFace, 'face');
-                    faceUrl = rawFace.startsWith('data:image') ? rawFace : (savedPath || rawFace);
-                }
+                faceUrl = rawFace.startsWith('data:image')
+                    ? rawFace
+                    : (rawFace.includes('mockselfie') || rawFace.length <= 255 ? rawFace : (saveBase64Image(rawFace, 'face') || rawFace));
             }
         }
 
@@ -1984,9 +2092,9 @@ app.post('/api/orders', orderLimiter, async (req, res) => {
             if (!isAdminReq) {
                 const [quotaRows] = await conn.query(
                     `SELECT COUNT(*) as cnt FROM orders
-                     WHERE customer_type = 'STUDENT' AND status != 'CANCELLED' AND parent_order_number IS NULL AND DATE(created_at) = CURDATE()
+                     WHERE customer_type = 'STUDENT' AND status != 'CANCELLED' AND parent_order_number IS NULL AND DATE(created_at) = ?
                      AND (student_id_num = ? OR student_email = ?)`,
-                    [studId, email]
+                    [getJakartaTodayISO(), studId, email]
                 );
                 if (quotaRows[0].cnt >= STUDENT_DAILY_LIMIT) {
                     await conn.rollback();
@@ -2049,7 +2157,7 @@ app.post('/api/orders', orderLimiter, async (req, res) => {
             await conn.query(`
                 INSERT INTO stock_mutations (id, raw_material_id, type, quantity, balance_after, reference_order_number, notes)
                 VALUES (?, ?, 'SALE', ?, ?, ?, ?)
-            `, [crypto.randomUUID(), mId, info.needed, newStock, orderNumber, `Pengurangan stok pesanan #${orderNumber}`]);
+            `, [crypto.randomUUID(), mId, -Math.abs(info.needed), newStock, orderNumber, `Pengurangan stok pesanan #${orderNumber}`]);
 
             const [allRec] = await conn.query('SELECT product_id, quantity_needed FROM product_recipes WHERE raw_material_id = ?', [mId]);
             for (const ar of allRec) {
@@ -2086,12 +2194,12 @@ app.post('/api/orders', orderLimiter, async (req, res) => {
             await conn.query(`
                 INSERT INTO order_items (
                     id, order_id, product_id, product_name, quantity, base_price,
-                    regular_base_price, price, regular_price, savings, line_total, options_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    regular_base_price, price, regular_price, savings, line_total, note, options_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             `, [
                 item.id, orderId, item.product_id, item.product_name, item.quantity,
                 item.base_price, item.regular_base_price, item.price, item.regular_price,
-                item.savings, item.line_total, item.options_json
+                item.savings, item.line_total, item.note, item.options_json
             ]);
         }
 
@@ -2190,17 +2298,33 @@ app.post('/api/webhook/midtrans', async (req, res) => {
 // Endpoint Detail & Pelacakan Pesanan Customer
 app.get('/api/orders/:orderNum', async (req, res) => {
     try {
-        const [orders] = await pool.query('SELECT * FROM orders WHERE order_number = ?', [req.params.orderNum]);
+        const [orders] = await pool.query(
+            'SELECT *, TIMESTAMPDIFF(SECOND, created_at, NOW()) AS age_seconds FROM orders WHERE order_number = ?',
+            [req.params.orderNum]
+        );
         if (!orders.length) return res.status(404).json({ message: 'Not found' });
         let o = orders[0];
 
         if (req.query.access !== o.payment_ref) return res.status(403).json({ message: 'Akses ditolak' });
 
         if (o.payment_status === 'PENDING' && (o.payment_method === 'QRIS' || o.payment_method === 'QRIS_DEMO')) {
-            const ageMinutes = (Date.now() - new Date(o.created_at).getTime()) / 60000;
+            const ageMinutes = Number(o.age_seconds || 0) / 60;
             if (ageMinutes >= QRIS_EXPIRY_MINUTES) {
-                await pool.query("UPDATE orders SET status = 'CANCELLED', payment_status = 'FAILED' WHERE order_number = ?", [o.order_number]);
-                o.payment_status = 'FAILED'; o.status = 'CANCELLED';
+                const expConn = await pool.getConnection();
+                try {
+                    await expConn.beginTransaction();
+                    const [locked] = await expConn.query('SELECT id, order_number, status, payment_status FROM orders WHERE id = ? FOR UPDATE', [o.id]);
+                    if (locked.length && locked[0].payment_status === 'PENDING' && locked[0].status !== 'CANCELLED') {
+                        await expConn.query("UPDATE orders SET status = 'CANCELLED', payment_status = 'FAILED' WHERE id = ?", [o.id]);
+                        await restoreOrderMaterials(expConn, o.id, o.order_number, 'ADJUSTMENT', `Restorasi stok QRIS kadaluarsa #${o.order_number}`);
+                    }
+                    await expConn.commit();
+                    o.payment_status = 'FAILED'; o.status = 'CANCELLED';
+                } catch (expErr) {
+                    await expConn.rollback().catch(() => {});
+                } finally {
+                    expConn.release();
+                }
             }
         }
 
@@ -2218,13 +2342,14 @@ app.get('/api/orders/:orderNum', async (req, res) => {
             }
         }
         const expiresInSec = (o.payment_status === 'PENDING' && (o.payment_method === 'QRIS' || o.payment_method === 'QRIS_DEMO'))
-            ? Math.max(0, Math.round(QRIS_EXPIRY_MINUTES * 60 - (Date.now() - new Date(o.created_at).getTime()) / 1000))
+            ? Math.max(0, Math.round(QRIS_EXPIRY_MINUTES * 60 - Number(o.age_seconds || 0)))
             : null;
 
         res.json({
             parentOrderNumber: o.parent_order_number || null,
             addons,
             qrisExpiresInSec: expiresInSec,
+            demoMode: IS_DEMO,
             orderNumber: o.order_number,
             queueNumber: o.queue_number,
             tableName: o.table_name,
@@ -2244,7 +2369,7 @@ app.get('/api/orders/:orderNum', async (req, res) => {
                 merchantName: MERCHANT_QRIS.merchantName,
                 nmid: MERCHANT_QRIS.nmid,
                 acquirer: MERCHANT_QRIS.acquirer,
-                proofUrl: resolvePhotoUrl(o.payment_proof_url, o.order_number, 'receipt'),
+                proofUrl: resolvePhotoUrl(o.payment_proof_url, o.order_number, 'receipt', o.payment_ref),
                 receiptRrn: o.payment_receipt_rrn,
                 aiStatus: o.payment_ai_status || 'PENDING',
                 aiAnalysis: typeof o.payment_ai_analysis === 'string' ? JSON.parse(o.payment_ai_analysis || '{}') : (o.payment_ai_analysis || null),
@@ -2261,8 +2386,8 @@ app.get('/api/orders/:orderNum', async (req, res) => {
                 campus: o.student_campus,
                 studentId: o.student_id_num,
                 email: o.student_email,
-                studentPhoto: resolvePhotoUrl(o.student_photo_url, o.order_number, 'ktm'),
-                facePhoto: resolvePhotoUrl(o.student_face_url, o.order_number, 'face'),
+                studentPhoto: resolvePhotoUrl(o.student_photo_url, o.order_number, 'ktm', o.payment_ref),
+                facePhoto: resolvePhotoUrl(o.student_face_url, o.order_number, 'face', o.payment_ref),
                 facultyId: o.student_faculty_id,
                 facultyCode: o.student_faculty_code,
                 facultyName: o.student_faculty_name,
@@ -2287,14 +2412,17 @@ app.get('/api/orders/:orderNum', async (req, res) => {
     } catch (err) { res.status(500).json({ message: "Server Error" }); }
 });
 
-// Endpoint untuk streaming foto KTM, Foto Wajah, atau Bukti Pembayaran QRIS dari MySQL / uploads secara persisten
+// Endpoint untuk streaming foto KTM, Foto Wajah, atau Bukti Pembayaran QRIS (Dilindungi token akses/admin)
 app.get('/api/orders/:orderNum/photo/:type', async (req, res) => {
     try {
         const { orderNum, type } = req.params;
         const col = type === 'face' ? 'student_face_url' : (type === 'receipt' ? 'payment_proof_url' : 'student_photo_url');
-        const [rows] = await pool.query(`SELECT ${col} AS photo FROM orders WHERE order_number = ?`, [orderNum]);
+        const [rows] = await pool.query(`SELECT ${col} AS photo, payment_ref FROM orders WHERE order_number = ?`, [orderNum]);
         if (!rows.length || !rows[0].photo) {
             return res.status(404).send('Photo not found');
+        }
+        if (!IS_DEMO && !verifyOrderAccessOrStaff(req, rows[0])) {
+            return res.status(403).send('Akses foto ditolak');
         }
         const photo = rows[0].photo;
         if (photo.startsWith('data:image/')) {
@@ -2344,11 +2472,9 @@ app.post('/api/orders/:orderNum/payment-proof', async (req, res) => {
         }
         const ord = orders[0];
 
-        // Autentikasi: Pelanggan via accessToken atau Admin via auth cookie
-        const cookieToken = getCookies(req).cc_demo_admin;
-        const authHeader = req.headers.authorization;
-        const isAdmin = Boolean(cookieToken || authHeader);
-        if (!isAdmin && ord.payment_ref !== accessToken) {
+        // Autentikasi: Pelanggan via accessToken atau Admin via JWT terverifikasi
+        const staffUser = getVerifiedStaffUser(req);
+        if (!staffUser && ord.payment_ref !== accessToken) {
             await conn.rollback();
             conn.release();
             return res.status(403).json({ message: 'Akses pesanan tidak valid.' });
@@ -2469,7 +2595,7 @@ app.post('/api/orders/:orderNum/payment-proof', async (req, res) => {
                 : 'Bukti pembayaran berhasil diunggah dan sedang dalam peninjauan kasir.',
             aiStatus,
             aiAnalysis,
-            proofUrl: `/api/orders/${ord.order_number}/photo/receipt`
+            proofUrl: `/api/orders/${ord.order_number}/photo/receipt?access=${encodeURIComponent(ord.payment_ref || '')}`
         });
     } catch (err) {
         await conn.rollback().catch(() => {});
@@ -2501,6 +2627,7 @@ const authRole = (...allowedRoles) => (req, res, next) => {
 const authAdmin = authRole('ADMIN', 'CASHIER');
 const authSuperAdmin = authRole('ADMIN');
 const authKitchen = authRole('ADMIN', 'KITCHEN');
+const authStaff = authRole('ADMIN', 'CASHIER', 'KITCHEN');
 
 // Endpoint Login Staff / Kasir / Dapur
 app.post('/api/admin/login', loginLimiter, async (req, res) => {
@@ -2655,8 +2782,11 @@ app.delete('/api/admin/staff/:id', authSuperAdmin, async (req, res) => {
     }
 });
 
-// Endpoint Pembayaran QRIS Sandbox Demo (Tanpa auth cookie agar bisa dipanggil customer/sandbox/test)
+// Endpoint Pembayaran QRIS Sandbox Demo (HANYA aktif di APP_MODE=demo)
 app.post('/api/demo/payments/:orderNum/pay', async (req, res) => {
+    if (!IS_DEMO) {
+        return res.status(403).json({ message: 'Endpoint simulasi pembayaran demo dinonaktifkan pada mode produksi.' });
+    }
     const conn = await pool.getConnection();
     try {
         await conn.beginTransaction();
@@ -2736,43 +2866,74 @@ app.patch('/api/admin/orders/:orderNumber/verify-student', authAdmin, async (req
         const o = orders[0];
 
         if (status === 'REJECTED') {
-            await conn.query(`
-                UPDATE orders
-                SET verification_status = 'REJECTED',
-                    rejection_reason = ?,
-                    customer_type = 'REGULAR',
-                    total_savings = 0.00
-                WHERE order_number = ? OR parent_order_number = ?
-            `, [reason || 'Foto selfie bukan kartu mahasiswa', orderNum, orderNum]);
-
-            const [items] = await conn.query('SELECT * FROM order_items WHERE order_id = ?', [o.id]);
-
-            let newSubtotal = 0;
-            for (const it of items) {
-                const regPrice = Number(it.regular_price);
-                const regBasePrice = Number(it.regular_base_price);
-                const lineTotal = regPrice * it.quantity;
-                newSubtotal += lineTotal;
-
-                await conn.query(`
-                    UPDATE order_items
-                    SET price = ?, base_price = ?, savings = 0.00, line_total = ?
-                    WHERE id = ?
-                `, [regPrice, regBasePrice, lineTotal, it.id]);
+            if (o.payment_status === 'PAID') {
+                await conn.query(
+                    `UPDATE orders SET verification_status = 'REJECTED', rejection_reason = ? WHERE order_number = ? OR parent_order_number = ?`,
+                    [reason || 'Foto selfie bukan kartu mahasiswa', orderNum, orderNum]
+                );
+                await conn.commit();
+                await logAudit(req.user.id, req.user.name, req.user.role, 'STUDENT_REJECT_POSTPAID', 'ORDER', o.order_number, { reason }, req);
+                broadcast('order-update', {
+                    orderNumber: o.order_number,
+                    status: o.status,
+                    verificationStatus: 'REJECTED',
+                    rejectionReason: reason || 'Foto selfie bukan kartu mahasiswa'
+                });
+                return res.json({
+                    ok: true,
+                    orderNumber: o.order_number,
+                    customerType: o.customer_type,
+                    totalSavings: Number(o.total_savings || 0),
+                    subtotal: Number(o.subtotal),
+                    total: Number(o.total),
+                    studentInfo: {
+                        verificationStatus: 'REJECTED',
+                        rejectionReason: reason || null,
+                        studentName: o.student_name,
+                        campus: o.student_campus,
+                        studentId: o.student_id_num
+                    }
+                });
             }
 
             const [setRows] = await conn.query('SELECT service_fee, tax_percent FROM settings WHERE id = 1');
             const sFeePct = setRows.length ? Number(setRows[0].service_fee) : 5;
             const taxPct = setRows.length ? Number(setRows[0].tax_percent) : 11;
-            const newFee = Math.round(newSubtotal * sFeePct / 100);
-            const newTax = Math.round((newSubtotal + newFee) * taxPct / 100);
-            const newTotal = newSubtotal + newFee + newTax;
 
-            await conn.query(`
-                UPDATE orders
-                SET subtotal = ?, service_fee = ?, tax = ?, total = ?
-                WHERE id = ?
-            `, [newSubtotal, newFee, newTax, newTotal, o.id]);
+            // Revert main order & any unpaid child add-on orders back to REGULAR pricing
+            const [targetOrders] = await conn.query(
+                `SELECT * FROM orders WHERE (order_number = ? OR parent_order_number = ?) AND payment_status != 'PAID'`,
+                [orderNum, orderNum]
+            );
+
+            for (const targetOrd of targetOrders) {
+                const [tItems] = await conn.query('SELECT * FROM order_items WHERE order_id = ?', [targetOrd.id]);
+                let sub = 0;
+                for (const it of tItems) {
+                    const regPrice = Number(it.regular_price);
+                    const regBasePrice = Number(it.regular_base_price);
+                    const lineTotal = regPrice * it.quantity;
+                    sub += lineTotal;
+                    await conn.query(
+                        `UPDATE order_items SET price = ?, base_price = ?, savings = 0.00, line_total = ? WHERE id = ?`,
+                        [regPrice, regBasePrice, lineTotal, it.id]
+                    );
+                }
+                const fee = Math.round(sub * sFeePct / 100);
+                const taxVal = Math.round((sub + fee) * taxPct / 100);
+                const uCode = Number(targetOrd.payment_unique_code || 0);
+                const tot = sub + fee + taxVal + uCode;
+                await conn.query(
+                    `UPDATE orders
+                     SET verification_status = 'REJECTED',
+                         rejection_reason = ?,
+                         customer_type = 'REGULAR',
+                         total_savings = 0.00,
+                         subtotal = ?, service_fee = ?, tax = ?, total = ?
+                     WHERE id = ?`,
+                    [reason || 'Foto selfie bukan kartu mahasiswa', sub, fee, taxVal, tot, targetOrd.id]
+                );
+            }
 
             await conn.commit();
 
@@ -2890,18 +3051,19 @@ app.patch('/api/admin/orders/:orderNumber/payment', authAdmin, async (req, res) 
             return res.status(400).json({ message: 'Pesanan sudah dibatalkan.' });
         }
 
-        const amountPaid = Number(req.body.amountPaid ?? req.body.cashGiven ?? o.total);
-        if (amountPaid < Number(o.total)) {
+        const rawAmount = req.body?.amountPaid ?? req.body?.cashGiven ?? o.total;
+        const amountPaid = Number(rawAmount);
+        if (!Number.isFinite(amountPaid) || amountPaid < Number(o.total)) {
             await conn.rollback();
             return res.status(400).json({
-                message: `Nominal uang yang diterima (Rp ${amountPaid.toLocaleString('id-ID')}) kurang dari total tagihan (Rp ${Number(o.total).toLocaleString('id-ID')}).`
+                message: `Nominal uang yang diterima (${Number.isFinite(amountPaid) ? 'Rp ' + amountPaid.toLocaleString('id-ID') : 'tidak valid'}) kurang dari total tagihan (Rp ${Number(o.total).toLocaleString('id-ID')}).`
             });
         }
         const change = Math.max(0, amountPaid - Number(o.total));
 
         await conn.query('UPDATE orders SET payment_status = "PAID", paid_at = NOW(), payment_verified_by = ?, payment_verified_at = NOW() WHERE order_number = ?', [req.user?.name || 'Kasir', req.params.orderNumber]);
 
-        const [openShift] = await conn.query('SELECT id FROM cashier_shifts WHERE cashier_id = ? AND status = "OPEN"', [req.user.id]);
+        const [openShift] = await conn.query('SELECT id FROM cashier_shifts WHERE status = "OPEN" ORDER BY started_at DESC LIMIT 1');
         if (openShift.length) {
             const isCash = o.payment_method === 'CASH';
             await conn.query(`
@@ -2922,6 +3084,12 @@ app.patch('/api/admin/orders/:orderNumber/payment', authAdmin, async (req, res) 
                     VALUES (?, ?, ?, ?, ?)
                     ON DUPLICATE KEY UPDATE points_balance = points_balance + VALUES(points_balance), total_spent = total_spent + VALUES(total_spent)
                 `, [crypto.randomUUID(), o.student_id_num, o.student_name || 'Pelajar', pointsEarned, Number(o.total)]);
+
+                const [acc] = await conn.query('SELECT points_balance FROM loyalty_accounts WHERE student_id_num = ?', [o.student_id_num]);
+                await conn.query(`
+                    INSERT INTO loyalty_logs (id, student_id_num, points_change, balance_after, type, reference_order_number, description)
+                    VALUES (?, ?, ?, ?, 'EARNED', ?, ?)
+                `, [crypto.randomUUID(), o.student_id_num, pointsEarned, acc[0]?.points_balance || pointsEarned, o.order_number, `Poin dari transaksi #${o.order_number}`]);
             }
         }
 
@@ -2973,31 +3141,46 @@ app.post('/api/admin/orders/:orderNumber/reject-proof', authAdmin, async (req, r
 
 // Update Status Alur Pesanan
 app.patch('/api/admin/orders/:orderNumber/status', authAdmin, async (req, res) => {
+    const conn = await pool.getConnection();
     try {
         const { status } = req.body;
         if (!status || !VALID_ORDER_STATUSES.includes(status)) {
             return res.status(400).json({ message: `Status tidak valid. Gunakan salah satu: ${VALID_ORDER_STATUSES.join(', ')}` });
         }
 
-        const [ords] = await pool.query('SELECT * FROM orders WHERE order_number = ?', [req.params.orderNumber]);
-        if (!ords.length) return res.status(404).json({ message: 'Pesanan tidak ditemukan' });
+        await conn.beginTransaction();
+        const [ords] = await conn.query('SELECT * FROM orders WHERE order_number = ? FOR UPDATE', [req.params.orderNumber]);
+        if (!ords.length) {
+            await conn.rollback();
+            return res.status(404).json({ message: 'Pesanan tidak ditemukan' });
+        }
         const ord = ords[0];
 
         if (ord.customer_type === 'STUDENT' && ord.payment_status !== 'PAID' && (status === 'PROCESSING' || status === 'READY')) {
+            await conn.rollback();
             return res.status(409).json({ message: 'Pesanan pelajar yang belum dibayar tidak dapat diproses dapur.' });
         }
         if (ord.payment_status === 'PAID' && status === 'CANCELLED') {
+            await conn.rollback();
             return res.status(409).json({ message: 'Pesanan yang sudah lunas tidak bisa dibatalkan langsung. Gunakan menu Void/Refund Pesanan.' });
         }
 
         if (status === 'PROCESSING') {
             if (req.headers['x-enforce-receipt'] === 'true' && !ord.receipt_printed) {
+                await conn.rollback();
                 return res.status(409).json({ message: 'Struk pesanan wajib dicetak terlebih dahulu sebelum memproses pesanan ke dapur.' });
             }
-            await pool.query('UPDATE orders SET status = ?, receipt_printed = 1, receipt_printed_at = COALESCE(receipt_printed_at, NOW()) WHERE order_number = ?', [status, req.params.orderNumber]);
+            await conn.query('UPDATE orders SET status = ?, receipt_printed = 1, receipt_printed_at = COALESCE(receipt_printed_at, NOW()) WHERE order_number = ?', [status, req.params.orderNumber]);
+        } else if (status === 'CANCELLED') {
+            if (ord.status !== 'CANCELLED') {
+                await restoreOrderMaterials(conn, ord.id, ord.order_number, 'ADJUSTMENT', `Restorasi stok pesanan dibatalkan #${ord.order_number}`);
+            }
+            await conn.query('UPDATE orders SET status = ? WHERE order_number = ?', [status, req.params.orderNumber]);
         } else {
-            await pool.query('UPDATE orders SET status = ? WHERE order_number = ?', [status, req.params.orderNumber]);
+            await conn.query('UPDATE orders SET status = ? WHERE order_number = ?', [status, req.params.orderNumber]);
         }
+
+        await conn.commit();
 
         broadcast('order-update', {
             orderNumber: req.params.orderNumber,
@@ -3023,7 +3206,12 @@ app.patch('/api/admin/orders/:orderNumber/status', authAdmin, async (req, res) =
 
         await logAudit(req.user.id, req.user.name, req.user.role, 'STATUS_CHANGE', 'ORDER', req.params.orderNumber, { from: ord.status, to: status }, req);
         res.json({ ok: true, status });
-    } catch(e) { res.status(500).json({ message: e.message }); }
+    } catch(e) {
+        await conn.rollback().catch(() => {});
+        res.status(500).json({ message: e.message });
+    } finally {
+        conn.release();
+    }
 });
 
 // Poin 17: Void / Refund Pesanan
@@ -3047,24 +3235,42 @@ app.post('/api/admin/orders/:orderNumber/void', authSuperAdmin, async (req, res)
             return res.status(400).json({ message: 'Pesanan sudah berstatus CANCELLED / REFUNDED sebelumnya. Stok tidak dapat dikembalikan ganda.' });
         }
 
-        const [items] = await conn.query('SELECT product_id, quantity FROM order_items WHERE order_id = ?', [o.id]);
-        for (const it of items) {
-            const [recipes] = await conn.query('SELECT raw_material_id, quantity_needed FROM product_recipes WHERE product_id = ?', [it.product_id]);
-            for (const r of recipes) {
-                const returnQty = Number(r.quantity_needed) * it.quantity;
-                await conn.query('UPDATE raw_materials SET current_stock = current_stock + ? WHERE id = ?', [returnQty, r.raw_material_id]);
+        await restoreOrderMaterials(conn, o.id, o.order_number, 'VOID_RESTORE', `Restorasi stok void #${o.order_number}: ${reason}`);
 
-                const [mat] = await conn.query('SELECT current_stock FROM raw_materials WHERE id = ?', [r.raw_material_id]);
-                const newStock = Number(mat[0]?.current_stock || 0);
-
-                await conn.query(`
-                    INSERT INTO stock_mutations (id, raw_material_id, type, quantity, balance_after, reference_order_number, notes)
-                    VALUES (?, ?, 'VOID_RESTORE', ?, ?, ?, ?)
-                `, [crypto.randomUUID(), r.raw_material_id, returnQty, newStock, o.order_number, `Restorasi stok void #${o.order_number}: ${reason}`]);
-
-                // Jika stok sekarang sudah di atas kebutuhan minimal, buka kembali ketersediaan produk
-                if (newStock >= Number(r.quantity_needed)) {
-                    await conn.query('UPDATE products SET is_available = 1 WHERE id = ?', [it.product_id]);
+        if (o.payment_status === 'PAID') {
+            const [openShift] = await conn.query('SELECT id, started_at FROM cashier_shifts WHERE status = "OPEN" ORDER BY started_at DESC LIMIT 1');
+            if (openShift.length && o.paid_at && new Date(o.paid_at) >= new Date(openShift[0].started_at)) {
+                const isCash = o.payment_method === 'CASH';
+                await conn.query(
+                    `UPDATE cashier_shifts
+                     SET total_orders_count = GREATEST(0, total_orders_count - 1),
+                         total_sales_cash = GREATEST(0, total_sales_cash - ?),
+                         total_sales_qris = GREATEST(0, total_sales_qris - ?),
+                         ending_cash_system = GREATEST(0, ending_cash_system - ?)
+                     WHERE id = ?`,
+                    [isCash ? Number(o.total) : 0, isCash ? 0 : Number(o.total), isCash ? Number(o.total) : 0, openShift[0].id]
+                );
+            }
+            if (o.customer_type === 'STUDENT' && o.student_id_num) {
+                const [earnedLogs] = await conn.query(
+                    `SELECT COALESCE(SUM(points_change), 0) AS pts FROM loyalty_logs WHERE reference_order_number = ? AND type = 'EARNED'`,
+                    [o.order_number]
+                );
+                const ptsToRevoke = Math.max(0, Number(earnedLogs[0]?.pts || 0));
+                if (ptsToRevoke > 0) {
+                    await conn.query(
+                        `UPDATE loyalty_accounts
+                         SET points_balance = GREATEST(0, points_balance - ?),
+                             total_spent = GREATEST(0, total_spent - ?)
+                         WHERE student_id_num = ?`,
+                        [ptsToRevoke, Number(o.total), o.student_id_num]
+                    );
+                    const [acc] = await conn.query('SELECT points_balance FROM loyalty_accounts WHERE student_id_num = ?', [o.student_id_num]);
+                    await conn.query(
+                        `INSERT INTO loyalty_logs (id, student_id_num, points_change, balance_after, type, reference_order_number, description)
+                         VALUES (?, ?, ?, ?, 'ADJUSTMENT', ?, ?)`,
+                        [crypto.randomUUID(), o.student_id_num, -ptsToRevoke, acc[0]?.points_balance || 0, o.order_number, `Pembatalan poin dari void #${o.order_number}`]
+                    );
                 }
             }
         }
@@ -3129,7 +3335,7 @@ app.post('/api/admin/orders/:orderNumber/claim-birthday', authAdmin, claimBirthd
 app.post('/api/admin/orders/:orderNumber/birthday-reward', authAdmin, claimBirthdayHandler);
 
 // Poin 5: Struk Pemesanan 3 Tahap & 2 Dapur
-app.get('/api/admin/orders/:orderNum/receipt', authAdmin, async (req, res) => {
+app.get('/api/admin/orders/:orderNum/receipt', authStaff, async (req, res) => {
     try {
         const [orders] = await pool.query('SELECT * FROM orders WHERE order_number = ?', [req.params.orderNum]);
         if (!orders.length) return res.status(404).json({ message: 'Pesanan tidak ditemukan' });
@@ -3190,7 +3396,7 @@ app.get('/api/admin/orders/:orderNum/receipt', authAdmin, async (req, res) => {
 });
 
 // Endpoint Konfirmasi Cetak Struk Pesanan
-app.post('/api/admin/orders/:orderNum/print', authAdmin, async (req, res) => {
+app.post('/api/admin/orders/:orderNum/print', authStaff, async (req, res) => {
     try {
         const [orders] = await pool.query('SELECT * FROM orders WHERE order_number = ?', [req.params.orderNum]);
         if (!orders.length) return res.status(404).json({ message: 'Pesanan tidak ditemukan' });
@@ -3222,7 +3428,7 @@ app.post('/api/admin/orders/:orderNum/print', authAdmin, async (req, res) => {
 // ==========================================
 // KITCHEN DISPLAY SYSTEM (KDS) ENDPOINTS
 // ==========================================
-app.get('/api/kds/orders', authKitchen, async (req, res) => {
+app.get('/api/kds/orders', authStaff, async (req, res) => {
     try {
         const station = req.query.station || 'ALL';
         const [orders] = await pool.query(`
@@ -3273,22 +3479,34 @@ app.get('/api/kds/orders', authKitchen, async (req, res) => {
     } catch(e) { res.status(500).json({ message: e.message }); }
 });
 
-app.patch('/api/kds/orders/:orderNumber/bump', authKitchen, async (req, res) => {
+app.patch('/api/kds/orders/:orderNumber/bump', authStaff, async (req, res) => {
     try {
-        const [ords] = await pool.query('SELECT status, table_name FROM orders WHERE order_number = ?', [req.params.orderNumber]);
+        const [ords] = await pool.query('SELECT status, table_name, customer_type, payment_status, receipt_printed FROM orders WHERE order_number = ?', [req.params.orderNumber]);
         if (!ords.length) return res.status(404).json({ message: 'Pesanan tidak ditemukan' });
-        const current = ords[0].status;
+        const o = ords[0];
+        const transitions = { NEW: 'PROCESSING', PROCESSING: 'READY', READY: 'COMPLETED' };
+        const nextStatus = transitions[o.status];
+        if (!nextStatus) {
+            return res.status(409).json({ message: `Status pesanan (${o.status}) sudah selesai atau dibatalkan, tidak dapat dimajukan.` });
+        }
 
-        let nextStatus = 'PROCESSING';
-        if (current === 'NEW') nextStatus = 'PROCESSING';
-        else if (current === 'PROCESSING') nextStatus = 'READY';
-        else if (current === 'READY') nextStatus = 'COMPLETED';
+        if (o.customer_type === 'STUDENT' && o.payment_status !== 'PAID' && (nextStatus === 'PROCESSING' || nextStatus === 'READY')) {
+            return res.status(409).json({ message: 'Pesanan pelajar yang belum dibayar tidak dapat diproses dapur.' });
+        }
+        if (nextStatus === 'PROCESSING' && req.headers['x-enforce-receipt'] === 'true' && !o.receipt_printed) {
+            return res.status(409).json({ message: 'Struk pesanan wajib dicetak terlebih dahulu sebelum memproses pesanan ke dapur.' });
+        }
 
-        await pool.query('UPDATE orders SET status = ? WHERE order_number = ?', [nextStatus, req.params.orderNumber]);
+        if (nextStatus === 'PROCESSING') {
+            await pool.query('UPDATE orders SET status = ?, receipt_printed = 1, receipt_printed_at = COALESCE(receipt_printed_at, NOW()) WHERE order_number = ?', [nextStatus, req.params.orderNumber]);
+        } else {
+            await pool.query('UPDATE orders SET status = ? WHERE order_number = ?', [nextStatus, req.params.orderNumber]);
+        }
 
         broadcast('order-update', {
             orderNumber: req.params.orderNumber,
-            status: nextStatus
+            status: nextStatus,
+            receiptPrinted: nextStatus === 'PROCESSING' ? true : Boolean(o.receipt_printed)
         });
         broadcast('kitchen-order', {
             orderNumber: req.params.orderNumber,
@@ -3298,12 +3516,13 @@ app.patch('/api/kds/orders/:orderNumber/bump', authKitchen, async (req, res) => 
         if (nextStatus === 'READY') {
             sendPushNotification('customer', req.params.orderNumber, {
                 title: `☕ PESANAN #${req.params.orderNumber} SIAP DIAMBIL!`,
-                body: `Pesanan di ${ords[0].table_name || 'meja Anda'} sudah selesai diracik. Silakan ambil di konter!`,
+                body: `Pesanan di ${o.table_name || 'meja Anda'} sudah selesai diracik. Silakan ambil di konter!`,
                 url: `/track/${req.params.orderNumber}`,
                 tag: `ready-${req.params.orderNumber}`
             });
         }
 
+        await logAudit(req.user.id, req.user.name, req.user.role, 'KDS_BUMP', 'ORDER', req.params.orderNumber, { from: o.status, to: nextStatus }, req);
         res.json({ ok: true, status: nextStatus });
     } catch(e) { res.status(500).json({ message: e.message }); }
 });
@@ -3313,11 +3532,16 @@ app.patch('/api/kds/orders/:orderNumber/bump', authKitchen, async (req, res) => 
 // ==========================================
 app.get('/api/admin/faculties', authAdmin, async (req, res) => {
     try {
-        const [rows] = await pool.query('SELECT * FROM faculties ORDER BY name ASC');
+        const [rows] = await pool.query('SELECT * FROM faculties ORDER BY is_active DESC, name ASC');
         res.json(rows.map(r => ({
-            ...r,
+            id: r.id,
+            code: r.code,
+            name: r.name,
+            color: r.color,
             colorTheme: r.color,
-            secondaryColor: r.secondary_color
+            secondaryColor: r.secondary_color,
+            icon: r.icon,
+            isActive: Boolean(r.is_active)
         })));
     } catch(e) { res.status(500).json({ message: e.message }); }
 });
@@ -3348,12 +3572,19 @@ app.patch('/api/admin/faculties/:id', authAdmin, async (req, res) => {
         if (!rows.length) return res.status(404).json({ message: 'Fakultas tidak ditemukan' });
         const old = rows[0];
         const b = req.body || {};
+        const nextCode = b.code !== undefined ? String(b.code).trim() : old.code;
+        if (!nextCode) return res.status(400).json({ message: 'Kode fakultas wajib diisi' });
+        if (nextCode !== old.code) {
+            const [dup] = await pool.query('SELECT id FROM faculties WHERE code = ? AND id != ?', [nextCode, req.params.id]);
+            if (dup.length) return res.status(409).json({ message: 'Kode fakultas sudah digunakan' });
+        }
 
         await pool.query(`
             UPDATE faculties
-            SET name = ?, color = ?, secondary_color = ?, is_active = ?
+            SET code = ?, name = ?, color = ?, secondary_color = ?, is_active = ?
             WHERE id = ?
         `, [
+            nextCode,
             b.name ?? old.name,
             b.color ?? b.colorTheme ?? old.color,
             b.secondaryColor ?? old.secondary_color,
@@ -3424,11 +3655,13 @@ app.post('/api/admin/materials', authAdmin, async (req, res) => {
         const id = 'mat-' + crypto.randomUUID().slice(0, 8);
         const minStock = Number(min_stock ?? minimum_stock ?? 50);
         const currStock = Number(current_stock ?? 0);
+        const skuPrefix = name.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6) || 'MAT';
+        const sku = `${skuPrefix}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
         await pool.query(`
             INSERT INTO raw_materials (id, name, sku, unit, current_stock, minimum_stock, cost_per_unit)
             VALUES (?, ?, ?, ?, ?, ?, 0)
-        `, [id, name, name.toUpperCase().slice(0, 6), unit || 'gram', currStock, minStock]);
-        res.status(201).json({ ok: true, id });
+        `, [id, name, sku, unit || 'gram', currStock, minStock]);
+        res.status(201).json({ ok: true, id, sku });
     } catch(e) { res.status(500).json({ message: e.message }); }
 });
 
@@ -3446,7 +3679,7 @@ app.post('/api/admin/materials/:id/adjust', authAdmin, async (req, res) => {
             return res.status(404).json({ message: 'Bahan baku tidak ditemukan' });
         }
         const m = mats[0];
-        const newStock = Number(m.current_stock) + qty;
+        const newStock = Math.round((Number(m.current_stock) + qty) * 100) / 100;
         if (newStock < 0) {
             await conn.rollback();
             return res.status(400).json({ message: 'Stok tidak boleh bernilai negatif' });
@@ -3457,6 +3690,7 @@ app.post('/api/admin/materials/:id/adjust', authAdmin, async (req, res) => {
             INSERT INTO stock_mutations (id, raw_material_id, type, quantity, balance_after, notes)
             VALUES (?, ?, 'ADJUSTMENT', ?, ?, ?)
         `, [crypto.randomUUID(), m.id, qty, newStock, notes || 'Penyesuaian stok manual']);
+        await syncProductsAvailability(conn, [m.id]);
 
         await conn.commit();
         res.json({ ok: true, current_stock: newStock });
@@ -3572,7 +3806,8 @@ app.post('/api/admin/inventory/materials/:id/adjust', authAdmin, async (req, res
         await conn.query(`
             INSERT INTO stock_mutations (id, raw_material_id, type, quantity, balance_after, notes)
             VALUES (?, ?, ?, ?, ?, ?)
-        `, [crypto.randomUUID(), m.id, type || 'ADJUSTMENT', Math.abs(qty), newStock, notes || 'Penyesuaian stok manual']);
+        `, [crypto.randomUUID(), m.id, type || 'ADJUSTMENT', qty, newStock, notes || 'Penyesuaian stok manual']);
+        await syncProductsAvailability(conn, [m.id]);
 
         await conn.commit();
         await logAudit(req.user.id, req.user.name, req.user.role, 'STOCK_ADJUST', 'INVENTORY', m.id, { qty, newStock, notes }, req);
@@ -3812,10 +4047,11 @@ app.delete('/api/admin/fraud/blacklist/:id', authAdmin, async (req, res) => {
 // ==========================================
 app.get('/api/admin/dashboard', authAdmin, async (req, res) => {
     try {
-        const [countRows] = await pool.query('SELECT status, COUNT(*) as count FROM orders WHERE DATE(created_at) = CURDATE() GROUP BY status');
+        const todayWib = getJakartaTodayISO();
+        const [countRows] = await pool.query('SELECT status, COUNT(*) as count FROM orders WHERE DATE(created_at) = ? GROUP BY status', [todayWib]);
         const counts = {}; countRows.forEach(r => counts[r.status] = r.count);
 
-        const [revRows] = await pool.query('SELECT customer_type, SUM(total) as revenue, SUM(total_savings) as savings, COUNT(*) as qty FROM orders WHERE payment_status = "PAID" AND DATE(created_at) = CURDATE() GROUP BY customer_type');
+        const [revRows] = await pool.query('SELECT customer_type, SUM(total) as revenue, SUM(total_savings) as savings, COUNT(*) as qty FROM orders WHERE payment_status = "PAID" AND DATE(created_at) = ? GROUP BY customer_type', [todayWib]);
 
         let revenue = 0, studentRevenue = 0, regularRevenue = 0, totalSavings = 0, studentCount = 0, regularCount = 0;
         revRows.forEach(r => {
@@ -3866,20 +4102,20 @@ app.get('/api/admin/dashboard', authAdmin, async (req, res) => {
 
 app.get('/api/admin/orders', authAdmin, async (req, res) => {
     try {
-        let query = 'SELECT * FROM orders WHERE 1=1'; const params = [];
-        if(req.query.status) { query += ' AND status = ?'; params.push(req.query.status); }
-        if(req.query.payment) { query += ' AND payment_status = ?'; params.push(req.query.payment); }
+        let query = 'SELECT o.*, ct.table_number AS joined_table_number FROM orders o LEFT JOIN cafe_tables ct ON ct.id = o.table_id WHERE 1=1'; const params = [];
+        if(req.query.status) { query += ' AND o.status = ?'; params.push(req.query.status); }
+        if(req.query.payment) { query += ' AND o.payment_status = ?'; params.push(req.query.payment); }
         if(req.query.date) { 
-            query += ' AND (DATE(created_at) = ? OR DATE(CONVERT_TZ(created_at, "+00:00", "+07:00")) = ? OR DATE(CONVERT_TZ(created_at, "+07:00", "+00:00")) = ?)'; 
+            query += ' AND (DATE(o.created_at) = ? OR DATE(CONVERT_TZ(o.created_at, "+00:00", "+07:00")) = ? OR DATE(CONVERT_TZ(o.created_at, "+07:00", "+00:00")) = ?)'; 
             params.push(req.query.date, req.query.date, req.query.date); 
         }
-        if(req.query.customerType) { query += ' AND customer_type = ?'; params.push(req.query.customerType); }
+        if(req.query.customerType) { query += ' AND o.customer_type = ?'; params.push(req.query.customerType); }
         if(req.query.q) { 
-            query += ' AND (order_number LIKE ? OR student_name LIKE ? OR student_id_num LIKE ? OR table_name LIKE ?)'; 
+            query += ' AND (o.order_number LIKE ? OR o.student_name LIKE ? OR o.student_id_num LIKE ? OR o.table_name LIKE ?)'; 
             const qPattern = `%${req.query.q}%`;
             params.push(qPattern, qPattern, qPattern, qPattern); 
         }
-        query += ' ORDER BY created_at DESC LIMIT 50';
+        query += ' ORDER BY o.created_at DESC LIMIT 50';
 
         const [orders] = await pool.query(query, params);
         const today = new Date();
@@ -3903,7 +4139,7 @@ app.get('/api/admin/orders', authAdmin, async (req, res) => {
                 note: i.note || '',
                 options: typeof i.options_json === 'string' ? JSON.parse(i.options_json || '{}') : (i.options_json || {})
             }));
-            o.orderNumber = o.order_number; o.queueNumber = o.queue_number; o.tableName = o.table_name; o.customerType = o.customer_type;
+            o.orderNumber = o.order_number; o.queueNumber = o.queue_number; o.tableName = o.table_name; o.tableNumber = o.joined_table_number || null; o.customerType = o.customer_type;
             o.total = Number(o.total); o.subtotal = Number(o.subtotal); o.totalSavings = Number(o.total_savings || 0);
             o.payment = {
                 status: o.payment_status,
@@ -3917,7 +4153,17 @@ app.get('/api/admin/orders', authAdmin, async (req, res) => {
                 verifiedBy: o.payment_verified_by || null,
                 verifiedAt: o.payment_verified_at || null
             };
-            o.createdAt = o.created_at; o.history = [];
+            o.createdAt = o.created_at;
+            const history = [{ status: 'NEW', label: 'Pesanan Masuk', at: o.created_at }];
+            if (o.paid_at) history.push({ status: 'PAID', label: `Pembayaran Lunas (${o.payment_method === 'CASH' ? 'Kasir' : 'QRIS'})`, at: o.paid_at });
+            if (o.receipt_printed_at) history.push({ status: 'PRINTED', label: 'Struk Dicetak', at: o.receipt_printed_at });
+            if (o.status === 'PROCESSING' || o.status === 'READY' || o.status === 'COMPLETED') {
+                history.push({ status: o.status, label: o.status === 'PROCESSING' ? 'Sedang Diracik/Dimasak' : (o.status === 'READY' ? 'Pesanan Siap Diambil' : 'Pesanan Selesai'), at: o.updated_at || o.created_at });
+            }
+            if (o.voided_at || o.status === 'CANCELLED') {
+                history.push({ status: 'CANCELLED', label: o.void_reason ? `Dibatalkan / Void (${o.void_reason})` : 'Pesanan Dibatalkan', at: o.voided_at || o.updated_at || o.created_at });
+            }
+            o.history = history;
             o.parentOrderNumber = o.parent_order_number || null;
             o.receiptPrinted = Boolean(o.receipt_printed); o.receiptPrintedAt = o.receipt_printed_at;
             if(o.customer_type === 'STUDENT') {
@@ -3944,12 +4190,13 @@ app.get('/api/admin/orders', authAdmin, async (req, res) => {
 app.get('/api/admin/reports', authAdmin, async (req, res) => {
     try {
         const days = Math.max(1, Math.min(365, Number(req.query.days) || 30));
+        const todayWib = getJakartaTodayISO();
         const [stats] = await pool.query(`
             SELECT customer_type, SUM(total) as revenue, SUM(total_savings) as savings, COUNT(*) as qty
             FROM orders
-            WHERE payment_status = "PAID" AND created_at >= DATE_SUB(CURDATE(), INTERVAL ? DAY)
+            WHERE payment_status = "PAID" AND DATE(created_at) >= DATE_SUB(?, INTERVAL ? DAY)
             GROUP BY customer_type
-        `, [days]);
+        `, [todayWib, days - 1]);
 
         let revenue = 0, studentRevenue = 0, regularRevenue = 0, studentSavings = 0, studentOrders = 0, regularOrders = 0;
         stats.forEach(r => {
@@ -3964,31 +4211,31 @@ app.get('/api/admin/reports', authAdmin, async (req, res) => {
         const [byDayRows] = await pool.query(`
             SELECT DATE(created_at) as date, SUM(total) as total
             FROM orders
-            WHERE payment_status = "PAID" AND created_at >= DATE_SUB(CURDATE(), INTERVAL ? DAY)
+            WHERE payment_status = "PAID" AND DATE(created_at) >= DATE_SUB(?, INTERVAL ? DAY)
             GROUP BY DATE(created_at) ORDER BY date ASC
-        `, [days]);
+        `, [todayWib, days - 1]);
 
         const [bestRows] = await pool.query(`
             SELECT product_name as name, SUM(quantity) as qty
             FROM order_items oi
             JOIN orders o ON oi.order_id = o.id
-            WHERE o.payment_status = "PAID" AND o.created_at >= DATE_SUB(CURDATE(), INTERVAL ? DAY)
+            WHERE o.payment_status = "PAID" AND DATE(o.created_at) >= DATE_SUB(?, INTERVAL ? DAY)
             GROUP BY product_name ORDER BY qty DESC LIMIT 8
-        `, [days]);
+        `, [todayWib, days - 1]);
 
         const [hourRows] = await pool.query(`
             SELECT HOUR(created_at) as hr, COUNT(*) as count, SUM(total) as total
             FROM orders
-            WHERE payment_status = "PAID" AND created_at >= DATE_SUB(CURDATE(), INTERVAL ? DAY)
+            WHERE payment_status = "PAID" AND DATE(created_at) >= DATE_SUB(?, INTERVAL ? DAY)
             GROUP BY HOUR(created_at) ORDER BY hr ASC
-        `, [days]);
+        `, [todayWib, days - 1]);
 
         const [facRows] = await pool.query(`
             SELECT COALESCE(student_faculty_name, 'Lainnya / Umum') as faculty, COUNT(*) as orders_count, SUM(total) as revenue
             FROM orders
-            WHERE payment_status = "PAID" AND customer_type = 'STUDENT' AND created_at >= DATE_SUB(CURDATE(), INTERVAL ? DAY)
+            WHERE payment_status = "PAID" AND customer_type = 'STUDENT' AND DATE(created_at) >= DATE_SUB(?, INTERVAL ? DAY)
             GROUP BY student_faculty_name ORDER BY revenue DESC
-        `, [days]);
+        `, [todayWib, days - 1]);
 
         const [catRows] = await pool.query(`
             SELECT COALESCE(c.name, 'Lainnya') as category, COALESCE(c.is_tobacco, 0) as isTobacco, COUNT(DISTINCT o.id) as count, SUM(oi.line_total) as revenue, SUM(oi.quantity) as qty
@@ -3996,9 +4243,9 @@ app.get('/api/admin/reports', authAdmin, async (req, res) => {
             JOIN orders o ON oi.order_id = o.id
             LEFT JOIN products p ON oi.product_id = p.id
             LEFT JOIN categories c ON p.category_id = c.id
-            WHERE o.payment_status = "PAID" AND o.created_at >= DATE_SUB(CURDATE(), INTERVAL ? DAY)
+            WHERE o.payment_status = "PAID" AND DATE(o.created_at) >= DATE_SUB(?, INTERVAL ? DAY)
             GROUP BY c.id, c.name, c.is_tobacco ORDER BY revenue DESC
-        `, [days]);
+        `, [todayWib, days - 1]);
 
         res.json({
             days, revenue, studentRevenue, regularRevenue, studentSavings,
@@ -4064,14 +4311,16 @@ app.post('/api/admin/tables', authAdmin, async (req, res) => {
 
 app.patch('/api/admin/tables/:id', authAdmin, async (req, res) => {
     try {
-        if (req.body.rotateToken) {
-            const token = `demo-table-13-v2-${crypto.randomBytes(4).toString('hex')}`;
+        const [rows] = await pool.query('SELECT * FROM cafe_tables WHERE id = ?', [req.params.id]);
+        if (!rows.length) return res.status(404).json({ message: 'Meja tidak ditemukan' });
+        const old = rows[0]; const b = req.body || {};
+        if (b.rotateToken) {
+            const rand = crypto.randomBytes(6).toString('hex');
+            const safeNum = String(old.table_number || 'tbl').toLowerCase().replace(/[^a-z0-9]+/g, '-');
+            const token = IS_DEMO ? `demo-table-${safeNum}-v2-${rand}` : `table-${safeNum}-${rand}`;
             await pool.query('UPDATE cafe_tables SET public_token=?, token_version=token_version+1 WHERE id=?', [token, req.params.id]);
             return res.json({ ok: true, publicToken: token });
         } else {
-            const [rows] = await pool.query('SELECT * FROM cafe_tables WHERE id = ?', [req.params.id]);
-            if (!rows.length) return res.status(404).json({ message: 'Meja tidak ditemukan' });
-            const old = rows[0]; const b = req.body || {};
             await pool.query('UPDATE cafe_tables SET table_number=?, name=?, is_active=? WHERE id=?', [b.tableNumber ?? old.table_number, b.name ?? old.name, b.active !== undefined ? (b.active ? 1 : 0) : old.is_active, req.params.id]);
             return res.json({ ok: true, active: b.active !== undefined ? Boolean(b.active) : Boolean(old.is_active) });
         }
@@ -4319,8 +4568,11 @@ app.post('/api/admin/gemini/test', authAdmin, async (req, res) => {
     }
 });
 
-// Demo Reset Endpoint: Menyiapkan Data Realistis untuk Demo 5 Menit
-app.post('/api/admin/demo/reset', authAdmin, async (req, res) => {
+// Demo Reset Endpoint: Khusus ADMIN pada APP_MODE=demo
+app.post('/api/admin/demo/reset', authSuperAdmin, async (req, res) => {
+    if (!IS_DEMO) {
+        return res.status(403).json({ message: 'Endpoint reset data demo dinonaktifkan pada mode produksi.' });
+    }
     const conn = await pool.getConnection();
     try {
         await conn.beginTransaction();
@@ -4504,12 +4756,39 @@ app.use((req, res) => {
 
 const expireStaleQrisOrders = async () => {
     try {
-        await pool.query(
-            `UPDATE orders SET status = 'CANCELLED', payment_status = 'FAILED'
+        const [stale] = await pool.query(
+            `SELECT id, order_number FROM orders
              WHERE payment_status = 'PENDING' AND payment_method IN ('QRIS', 'QRIS_DEMO')
+             AND status != 'CANCELLED'
              AND created_at < (NOW() - INTERVAL ? MINUTE)`,
             [QRIS_EXPIRY_MINUTES]
         );
+        for (const row of stale) {
+            const conn = await pool.getConnection();
+            try {
+                await conn.beginTransaction();
+                const [locked] = await conn.query(
+                    `SELECT id, order_number, status, payment_status FROM orders WHERE id = ? FOR UPDATE`,
+                    [row.id]
+                );
+                if (locked.length && locked[0].payment_status === 'PENDING' && locked[0].status !== 'CANCELLED') {
+                    await conn.query("UPDATE orders SET status = 'CANCELLED', payment_status = 'FAILED' WHERE id = ?", [row.id]);
+                    await restoreOrderMaterials(conn, row.id, row.order_number, 'ADJUSTMENT', `Restorasi stok QRIS kadaluarsa #${row.order_number}`);
+                    await conn.commit();
+                    broadcast('order-update', {
+                        orderNumber: row.order_number,
+                        status: 'CANCELLED',
+                        paymentStatus: 'FAILED'
+                    });
+                } else {
+                    await conn.rollback();
+                }
+            } catch (rowErr) {
+                await conn.rollback().catch(() => {});
+            } finally {
+                conn.release();
+            }
+        }
     } catch (err) {
         console.warn('[qris-expiry] Gagal memeriksa tagihan kedaluwarsa:', err.code || err.message);
     }
@@ -4592,20 +4871,14 @@ const ensureSchema = async () => {
                 await conn.query("ALTER TABLE products ADD COLUMN is_tobacco TINYINT(1) DEFAULT 0");
             }
 
-            // Nonaktifkan seluruh produk lama/dummy sehingga HANYA 65 menu resmi Cafe Campus yang aktif
-            const realProductIds = realCafeProducts.map(p => p.id);
-            await conn.query(`UPDATE products SET is_active = 0, is_available = 0 WHERE id NOT IN (${realProductIds.map(id => `'${id}'`).join(',')})`);
+            // Nonaktifkan hanya legacy dummy products, jangan nonaktifkan menu custom buatan admin
+            await conn.query("UPDATE products SET is_active = 0, is_available = 0 WHERE id IN ('prod-1','prod-2','prod-3','prod-4','prod-5','prod-6','prod-7','prod-8','prod-9','prod-10','prod-cig-1','prod-cig-2')");
 
-            // Upsert seluruh 65 produk resmi dari katalog menu flyer & promo
+            // Seed 65 produk resmi jika belum ada (tanpa menimpa harga/stok yang diedit admin)
             for (const p of realCafeProducts) {
                 await conn.query(`
-                    INSERT INTO products (id, category_id, name, description, price, student_price, emoji, image_url, is_available, customizable, sort_order, is_active, is_tobacco)
+                    INSERT IGNORE INTO products (id, category_id, name, description, price, student_price, emoji, image_url, is_available, customizable, sort_order, is_active, is_tobacco)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0)
-                    ON DUPLICATE KEY UPDATE 
-                        category_id=VALUES(category_id), name=VALUES(name), description=VALUES(description), price=VALUES(price), 
-                        student_price=VALUES(student_price), emoji=VALUES(emoji), image_url=VALUES(image_url), 
-                        is_available=VALUES(is_available), customizable=VALUES(customizable), sort_order=VALUES(sort_order), 
-                        is_active=1, is_tobacco=0
                 `, [p.id, p.cat, p.name, p.desc, p.price, p.studPrice, p.emoji, p.img, p.avail, p.custom, p.sort]);
             }
 
@@ -4791,20 +5064,18 @@ const ensureSchema = async () => {
             await conn.query("DELETE FROM admins WHERE email LIKE '%@cafecampus.demo'");
 
             await conn.query(`
-                INSERT INTO admins (id, name, email, password_hash, role)
+                INSERT IGNORE INTO admins (id, name, email, password_hash, role)
                 VALUES
                 ('admin-1', 'Administrator Cafe Campus', ?, ?, 'ADMIN'),
                 ('admin-kasir-1', 'Kasir Cafe Campus', 'kasir@cafecampus.my.id', ?, 'CASHIER'),
                 ('admin-dapur-1', 'Barista & Dapur', 'barista@cafecampus.my.id', ?, 'KITCHEN')
-                ON DUPLICATE KEY UPDATE name=VALUES(name), email=VALUES(email), role=VALUES(role)
             `, [realAdminEmail, realAdminHash, realCashierHash, realBaristaHash]);
 
-            // Ensure owner admin account
+            // Ensure owner admin account (never overwrite changed password)
             const ownerAdminHash = '$2b$10$RQenqcKIlf.zcn5PUG3T8.HsioO28Mgz1Bg17BMz4GI8QcRL7AGlK';
             await conn.query(`
-                INSERT INTO admins (id, name, email, password_hash, role)
+                INSERT IGNORE INTO admins (id, name, email, password_hash, role)
                 VALUES ('admin-owner-1', 'Fadhil Putra', 'fadhilputra0209@gmail.com', ?, 'ADMIN')
-                ON DUPLICATE KEY UPDATE name=VALUES(name), password_hash=VALUES(password_hash), role='ADMIN'
             `, [ownerAdminHash]);
 
             // 10. Tables: B1-B6, 101-105, 201-210, 301-309, 401-404, AD 1-AD 5
@@ -4856,14 +5127,13 @@ const ensureSchema = async () => {
                 { id: 'tbl-ad-5', number: 'AD 5', name: 'Meja AD 5', token: 'demo-table-ad-5' },
             ];
 
-            // Deactivate old demo tables (tbl-1 to tbl-12), keep them in DB for backwards compatibility
-            await conn.query("UPDATE cafe_tables SET is_active = 0 WHERE id NOT LIKE 'tbl-b%' AND id NOT LIKE 'tbl-10%' AND id NOT LIKE 'tbl-20%' AND id NOT LIKE 'tbl-21%' AND id NOT LIKE 'tbl-30%' AND id NOT LIKE 'tbl-40%' AND id NOT LIKE 'tbl-ad-%'");
+            // Deactivate only old legacy seed tables (tbl-1 to tbl-12), keep custom admin tables untouched
+            await conn.query("UPDATE cafe_tables SET is_active = 0 WHERE id IN ('tbl-1','tbl-2','tbl-3','tbl-4','tbl-5','tbl-6','tbl-7','tbl-8','tbl-9','tbl-10','tbl-11','tbl-12')");
 
             for (const t of requestedTables) {
                 await conn.query(`
-                    INSERT INTO cafe_tables (id, table_number, name, public_token, token_version, is_active)
+                    INSERT IGNORE INTO cafe_tables (id, table_number, name, public_token, token_version, is_active)
                     VALUES (?, ?, ?, ?, 1, 1)
-                    ON DUPLICATE KEY UPDATE table_number=VALUES(table_number), name=VALUES(name), is_active=1
                 `, [t.id, t.number, t.name, t.token]);
             }
 
@@ -4873,9 +5143,8 @@ const ensureSchema = async () => {
                 await conn.query("ALTER TABLE settings ADD COLUMN gemini_api_key VARCHAR(255) NULL");
             }
             await conn.query(`
-                INSERT INTO settings (id, cafe_name, cafe_address, cafe_phone, operating_hours, service_fee, tax_percent, qris_enabled, cash_enabled, sound_enabled, daily_report_enabled)
+                INSERT IGNORE INTO settings (id, cafe_name, cafe_address, cafe_phone, operating_hours, service_fee, tax_percent, qris_enabled, cash_enabled, sound_enabled, daily_report_enabled)
                 VALUES (1, 'Cafe Campus', 'Jl. Kampus Merdeka No. 42', '0812-3456-7890', '08:00 - 22:00 WIB', 5.00, 11.00, 1, 1, 1, 1)
-                ON DUPLICATE KEY UPDATE cafe_name=VALUES(cafe_name), service_fee=VALUES(service_fee), tax_percent=VALUES(tax_percent)
             `);
 
             // 12. Push Subscriptions
@@ -4938,20 +5207,14 @@ const ensureSchema = async () => {
             conn.release();
         }
 
-        if (process.env.PORT === '4188' || process.env.NODE_ENV === 'test') {
+        if (IS_DEMO && (process.env.PORT === '4188' || process.env.NODE_ENV === 'test')) {
             await pool.query("DELETE FROM order_items WHERE order_id IN (SELECT id FROM orders WHERE student_id_num IN ('2306781001', '000000', '13521999'))").catch(() => {});
             await pool.query("DELETE FROM orders WHERE student_id_num IN ('2306781001', '000000', '13521999') OR idempotency_key LIKE 'stud-%' OR idempotency_key LIKE 'quota-%' OR idempotency_key LIKE 'reg-%' OR idempotency_key LIKE 'cancel-%' OR idempotency_key LIKE 'fake-%' OR idempotency_key LIKE 'qris-%' OR idempotency_key LIKE 'sold-%'").catch(() => {});
         }
 
-        // Bersihkan seluruh data sample order (CC-INIT-%, CC-DEMO-%, CC-TEST-%) secara otomatis jika bukan di test runner PORT 4188
-        if (String(process.env.PORT) !== '4188') {
-            await pool.query("DELETE FROM order_items WHERE order_id IN (SELECT id FROM orders WHERE order_number LIKE 'CC-INIT-%' OR order_number LIKE 'CC-DEMO-%' OR order_number LIKE 'CC-TEST-%')").catch(() => {});
-            await pool.query("DELETE FROM orders WHERE order_number LIKE 'CC-INIT-%' OR order_number LIKE 'CC-DEMO-%' OR order_number LIKE 'CC-TEST-%'").catch(() => {});
-        }
-
         // Sample/demo transactions HANYA diisi jika secara khusus berjalan pada test harness (PORT 4188)
         if (IS_DEMO && String(process.env.PORT) === '4188') {
-            const [todayOrders] = await pool.query('SELECT COUNT(*) as cnt FROM orders WHERE payment_status = "PAID" AND DATE(created_at) = CURDATE()');
+            const [todayOrders] = await pool.query('SELECT COUNT(*) as cnt FROM orders WHERE payment_status = "PAID" AND DATE(created_at) = ?', [getJakartaTodayISO()]);
             if (todayOrders[0].cnt < 5) {
             const demoOrders = [
                 { num: 'CC-INIT-01', q: 'Q-001', tbl: 'Meja 01', type: 'STUDENT', sName: 'Rian Ardiansyah', campus: 'UI', nim: '2106781290', sub: 42000, sav: 12000, tot: 48930, method: 'QRIS_DEMO', st: 'COMPLETED' },
@@ -4986,6 +5249,7 @@ const ensureSchema = async () => {
 };
 
 await ensureSchema();
+await initPushTable();
 await expireStaleQrisOrders();
 setInterval(expireStaleQrisOrders, 60 * 1000);
 

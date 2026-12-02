@@ -428,9 +428,8 @@ CREATE TABLE `settings` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- Data untuk: `settings`
-INSERT INTO `settings` (`id`, `cafe_name`, `cafe_address`, `cafe_phone`, `operating_hours`, `service_fee`, `tax_percent`, `qris_enabled`, `cash_enabled`, `sound_enabled`, `daily_report_enabled`)
-VALUES (1, 'Cafe Campus', 'Jl. Kampus Merdeka No. 42', '0812-3456-7890', '08:00 - 22:00 WIB', 5.00, 11.00, 1, 1, 1, 1)
-ON DUPLICATE KEY UPDATE `cafe_name`=VALUES(`cafe_name`), `service_fee`=VALUES(`service_fee`), `tax_percent`=VALUES(`tax_percent`);
+INSERT IGNORE INTO `settings` (`id`, `cafe_name`, `cafe_address`, `cafe_phone`, `operating_hours`, `service_fee`, `tax_percent`, `qris_enabled`, `cash_enabled`, `sound_enabled`, `daily_report_enabled`)
+VALUES (1, 'Cafe Campus', 'Jl. Kampus Merdeka No. 42', '0812-3456-7890', '08:00 - 22:00 WIB', 5.00, 11.00, 1, 1, 1, 1);
 
 -- --------------------------------------------------------
 -- Struktur Tabel: `faculties` (Master Fakultas)
@@ -554,9 +553,9 @@ DROP TABLE IF EXISTS `push_subscriptions`;
 CREATE TABLE `push_subscriptions` (
   `endpoint` varchar(500) NOT NULL,
   `channel` varchar(50) NOT NULL DEFAULT 'customer',
-  `order_number` varchar(50) DEFAULT NULL,
-  `p256dh` varchar(255) DEFAULT NULL,
-  `auth` varchar(255) DEFAULT NULL,
+  `order_number` varchar(100) DEFAULT NULL,
+  `p256dh` varchar(255) NOT NULL,
+  `auth` varchar(255) NOT NULL,
   `created_at` timestamp NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (`endpoint`(255)),
   KEY `idx_push_order` (`order_number`)

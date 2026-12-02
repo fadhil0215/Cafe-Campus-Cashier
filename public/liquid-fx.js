@@ -86,7 +86,7 @@
           io.unobserve(en.target);
         }
       });
-    }, { rootMargin: '0px 0px -6% 0px', threshold: 0.05 });
+    }, { rootMargin: '80px 0px 80px 0px', threshold: 0 });
   }
 
   function enhance() {
@@ -106,7 +106,7 @@
         if (sp) links[l].title = sp.textContent.trim();
       }
     }
-    // reveal: tahan animasi elemen yang masih di bawah layar sampai terlihat
+    // reveal: tahan animasi hanya untuk kartu pendek di bawah viewport; panel panjang langsung tampil
     if (io) {
       var vh = window.innerHeight || 800;
       var items = document.querySelectorAll(REVEAL);
@@ -114,9 +114,15 @@
         var it = items[i];
         if (it.__lgSeen) continue;
         it.__lgSeen = true;
-        if (it.getBoundingClientRect().top > vh * 1.02) {
+        var rect = it.getBoundingClientRect();
+        if (rect.top > vh * 1.02 && rect.height < vh * 1.4) {
           it.classList.add('lg-wait');
           io.observe(it);
+          (function (el) {
+            setTimeout(function () {
+              if (el.classList.contains('lg-wait')) el.classList.remove('lg-wait');
+            }, 900);
+          })(it);
         }
       }
     }

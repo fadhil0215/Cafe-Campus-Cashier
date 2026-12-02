@@ -111,10 +111,10 @@ try {
     throw new Error('Tabel admins tersedia tetapi belum berisi akun. Seed administrator awal belum terpasang; periksa import database.sql.');
   }
 
-  // Provision real production administrator & staff accounts
+  // Provision real production administrator & staff accounts (without overwriting changed passwords)
   const configuredAdminEmail = String(process.env.ADMIN_EMAIL || 'admin@cafecampus.my.id').trim().toLowerCase();
   const configuredAdminPassword = String(process.env.ADMIN_PASSWORD || 'AdminCafe2026!');
-  const appMode = String(process.env.APP_MODE || 'production').trim().toLowerCase();
+  const forcePasswordReset = String(process.env.FORCE_ADMIN_PASSWORD_RESET || '').toLowerCase() === 'true';
 
   const newAdminHash = await bcrypt.hash(configuredAdminPassword, 12);
   const cashierHash = await bcrypt.hash('KasirCafe2026!', 12);
@@ -123,45 +123,38 @@ try {
   // 1. Delete all legacy demo accounts (@cafecampus.demo)
   await connection.query("DELETE FROM admins WHERE email LIKE '%@cafecampus.demo'");
 
-  // 2. Ensure real administrator account
-  await connection.query(
-    `INSERT INTO admins (id, name, email, password_hash, role)
-     VALUES ('admin-1', 'Administrator Cafe Campus', ?, ?, 'ADMIN')
-     ON DUPLICATE KEY UPDATE name=VALUES(name), email=VALUES(email), password_hash=VALUES(password_hash), role=VALUES(role)`,
-    [configuredAdminEmail, newAdminHash]
-  );
+  const seedAdmins = [
+    ['admin-1', 'Administrator Cafe Campus', configuredAdminEmail, newAdminHash, 'ADMIN'],
+    ['admin-kasir-1', 'Kasir Cafe Campus', 'kasir@cafecampus.my.id', cashierHash, 'CASHIER'],
+    ['admin-dapur-1', 'Barista & Dapur', 'barista@cafecampus.my.id', baristaHash, 'KITCHEN'],
+    ['admin-owner-1', 'Fadhil Putra', 'fadhilputra0209@gmail.com', '$2b$10$RQenqcKIlf.zcn5PUG3T8.HsioO28Mgz1Bg17BMz4GI8QcRL7AGlK', 'ADMIN'],
+  ];
 
-  // 3. Ensure real cashier account
-  await connection.query(
-    `INSERT INTO admins (id, name, email, password_hash, role)
-     VALUES ('admin-kasir-1', 'Kasir Cafe Campus', 'kasir@cafecampus.my.id', ?, 'CASHIER')
-     ON DUPLICATE KEY UPDATE name=VALUES(name), email=VALUES(email), role=VALUES(role)`,
-    [cashierHash]
-  );
+  for (const [id, name, email, hash, role] of seedAdmins) {
+    if (forcePasswordReset) {
+      await connection.query(
+        `INSERT INTO admins (id, name, email, password_hash, role)
+         VALUES (?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE name=VALUES(name), email=VALUES(email), password_hash=VALUES(password_hash), role=VALUES(role)`,
+        [id, name, email, hash, role]
+      );
+    } else {
+      // Only seed missing accounts (never overwrite modified passwords or emails in production)
+      await connection.query(
+        `INSERT IGNORE INTO admins (id, name, email, password_hash, role)
+         VALUES (?, ?, ?, ?, ?)`,
+        [id, name, email, hash, role]
+      );
+    }
+  }
+  console.log(`[db-setup] Akun administrator, kasir, dan barista terverifikasi (password existing tetap dipertahankan).`);
 
-  // 4. Ensure real kitchen/barista account
-  await connection.query(
-    `INSERT INTO admins (id, name, email, password_hash, role)
-     VALUES ('admin-dapur-1', 'Barista & Dapur', 'barista@cafecampus.my.id', ?, 'KITCHEN')
-     ON DUPLICATE KEY UPDATE name=VALUES(name), email=VALUES(email), role=VALUES(role)`,
-    [baristaHash]
-  );
-
-  // 4b. Ensure owner admin account
-  const ownerAdminHash = '$2b$10$RQenqcKIlf.zcn5PUG3T8.HsioO28Mgz1Bg17BMz4GI8QcRL7AGlK';
-  await connection.query(
-    `INSERT INTO admins (id, name, email, password_hash, role)
-     VALUES ('admin-owner-1', 'Fadhil Putra', 'fadhilputra0209@gmail.com', ?, 'ADMIN')
-     ON DUPLICATE KEY UPDATE name=VALUES(name), password_hash=VALUES(password_hash), role='ADMIN'`,
-    [ownerAdminHash]
-  );
-  console.log(`[db-setup] Akun administrator real (${configuredAdminEmail}, fadhilputra0209@gmail.com), kasir, dan barista berhasil dikonfigurasi.`);
-
-  // 5. Bersihkan seluruh transaksi sample demo dan audit demo bawaan
-  await connection.query("DELETE FROM order_items WHERE order_id IN (SELECT id FROM orders WHERE order_number LIKE 'CC-DEMO-%' OR order_number LIKE 'CC-INIT-%' OR order_number LIKE 'CC-TEST-%')");
-  await connection.query("DELETE FROM orders WHERE order_number LIKE 'CC-DEMO-%' OR order_number LIKE 'CC-INIT-%' OR order_number LIKE 'CC-TEST-%'");
-  await connection.query("DELETE FROM audit_logs WHERE JSON_EXTRACT(details, '$.email') LIKE '%@cafecampus.demo' OR user_name LIKE '%demo%'");
-  console.log('[db-setup] Transaksi sample demo (CC-INIT / CC-DEMO) dan log demo berhasil dibersihkan dari database.');
+  if (process.env.CLEAN_TEST_ORDERS === 'true') {
+    await connection.query("DELETE FROM order_items WHERE order_id IN (SELECT id FROM orders WHERE order_number LIKE 'CC-DEMO-%' OR order_number LIKE 'CC-INIT-%' OR order_number LIKE 'CC-TEST-%')");
+    await connection.query("DELETE FROM orders WHERE order_number LIKE 'CC-DEMO-%' OR order_number LIKE 'CC-INIT-%' OR order_number LIKE 'CC-TEST-%'");
+    await connection.query("DELETE FROM audit_logs WHERE JSON_EXTRACT(details, '$.email') LIKE '%@cafecampus.demo' OR user_name LIKE '%demo%'");
+    console.log('[db-setup] Transaksi sample demo (CC-INIT / CC-DEMO) dibersihkan.');
+  }
 
   // Sync requested tables: B1-B6, 101-105, 201-210, 301-309, 401-404, AD 1-AD 5
   const requestedTables = [
@@ -205,29 +198,23 @@ try {
     { id: 'tbl-ad-4', number: 'AD 4', name: 'Meja AD 4', token: 'demo-table-ad-4' },
     { id: 'tbl-ad-5', number: 'AD 5', name: 'Meja AD 5', token: 'demo-table-ad-5' },
   ];
-  await connection.query("UPDATE cafe_tables SET is_active = 0 WHERE id NOT LIKE 'tbl-b%' AND id NOT LIKE 'tbl-10%' AND id NOT LIKE 'tbl-20%' AND id NOT LIKE 'tbl-21%' AND id NOT LIKE 'tbl-30%' AND id NOT LIKE 'tbl-40%' AND id NOT LIKE 'tbl-ad-%'");
+  // Nonaktifkan hanya legacy seed tbl-1..tbl-12; pertahankan meja custom & status editan admin
+  await connection.query("UPDATE cafe_tables SET is_active = 0 WHERE id IN ('tbl-1','tbl-2','tbl-3','tbl-4','tbl-5','tbl-6','tbl-7','tbl-8','tbl-9','tbl-10','tbl-11','tbl-12')");
   for (const t of requestedTables) {
     await connection.query(`
-      INSERT INTO cafe_tables (id, table_number, name, public_token, token_version, is_active)
+      INSERT IGNORE INTO cafe_tables (id, table_number, name, public_token, token_version, is_active)
       VALUES (?, ?, ?, ?, 1, 1)
-      ON DUPLICATE KEY UPDATE table_number=VALUES(table_number), name=VALUES(name), is_active=1
     `, [t.id, t.number, t.name, t.token]);
   }
 
-  // Deactivate all old / dummy products so only real menu products are available
-  const realProductIds = realCafeProducts.map(p => p.id);
-  await connection.query(`UPDATE products SET is_active = 0, is_available = 0 WHERE id NOT IN (${realProductIds.map(id => `'${id}'`).join(',')})`);
+  // Nonaktifkan hanya legacy dummy seeds, pertahankan menu tambahan & perubahan harga/stok admin
+  await connection.query("UPDATE products SET is_active = 0, is_available = 0 WHERE id IN ('prod-1','prod-2','prod-3','prod-4','prod-5','prod-6','prod-7','prod-8','prod-9','prod-10','prod-cig-1','prod-cig-2')");
 
-  // Sync all 65 official Cafe Campus menu products
+  // Seed 65 official Cafe Campus menu products if not yet present
   for (const p of realCafeProducts) {
     await connection.query(`
-      INSERT INTO products (id, category_id, name, description, price, student_price, emoji, image_url, is_available, customizable, sort_order, is_active, is_tobacco)
+      INSERT IGNORE INTO products (id, category_id, name, description, price, student_price, emoji, image_url, is_available, customizable, sort_order, is_active, is_tobacco)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0)
-      ON DUPLICATE KEY UPDATE 
-        category_id=VALUES(category_id), name=VALUES(name), description=VALUES(description), price=VALUES(price), 
-        student_price=VALUES(student_price), emoji=VALUES(emoji), image_url=VALUES(image_url), 
-        is_available=VALUES(is_available), customizable=VALUES(customizable), sort_order=VALUES(sort_order), 
-        is_active=1, is_tobacco=0
     `, [p.id, p.cat, p.name, p.desc, p.price, p.studPrice, p.emoji, p.img, p.avail, p.custom, p.sort]);
   }
 

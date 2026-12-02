@@ -152,4 +152,12 @@ export function getDatabaseConfig(env = process.env) {
 
 const pool = mysql.createPool(getDatabaseConfig());
 
+// Selaraskan timezone sesi MySQL/MariaDB ke WIB (+07:00) agar NOW(), CURDATE(),
+// dan pembacaan TIMESTAMP konsisten antara server lokal maupun cloud (Railway).
+if (pool?.pool && typeof pool.pool.on === 'function') {
+  pool.pool.on('connection', (conn) => {
+    conn.query("SET time_zone = '+07:00'", () => {});
+  });
+}
+
 export default pool;

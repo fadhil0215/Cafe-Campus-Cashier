@@ -43,22 +43,25 @@ self.addEventListener('push', event => {
 self.addEventListener('notificationclick', event => {
   event.notification.close();
   const targetUrl = (event.notification.data && event.notification.data.url) ? event.notification.data.url : '/';
-  
-  event.waitUntil(
-    clients.matchAll({ type: 'window', includeUncontrolled: true }).then(clientList => {
-      // Jika tab sudah terbuka (baik di background maupun foreground)
-      for (const client of clientList) {
-        if ('focus' in client) {
-          if (client.url === targetUrl || client.url.includes('/track/') || client.url.includes('/orders')) {
-            client.navigate(targetUrl);
-            return client.focus();
+  let targetPath = '/';
+  try { targetPath = new URL(targetUrl, self.location.origin).pathname; } catch {}
+
+  event.waitUntil((async () => {
+    const clientList = await clients.matchAll({ type: 'window', includeUncontrolled: true });
+    for (const client of clientList) {
+      let cPath = '';
+      try { cPath = new URL(client.url).pathname; } catch {}
+      if ('focus' in client && (cPath === targetPath || cPath.includes('/track/') || cPath.includes('/admin'))) {
+        try {
+          if (typeof client.navigate === 'function' && cPath !== targetPath) {
+            await client.navigate(targetUrl);
           }
-        }
+        } catch {}
+        return client.focus();
       }
-      // Jika tab ditutup sebelumnya, buka tab baru
-      if (clients.openWindow) {
-        return clients.openWindow(targetUrl);
-      }
-    })
-  );
+    }
+    if (clients.openWindow) {
+      return clients.openWindow(targetUrl);
+    }
+  })());
 });
